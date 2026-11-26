@@ -41,6 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Hide seconds in the clock.",
     )
     parser.add_argument("--no-cpu", action="store_true", help="Hide the CPU panel.")
+    parser.add_argument("--no-network", action="store_true", help="Hide the Network panel.")
     parser.add_argument("--no-processes", action="store_true", help="Hide the GPU process table.")
     parser.add_argument(
         "--once",

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 import select
 import sys
 import termios
@@ -16,16 +17,25 @@ from rich.live import Live
 from gpu_clock.cpu import collect_cpu_info
 from gpu_clock.gpu import collect_gpu_info
 from gpu_clock.layout import build_snapshot
+from gpu_clock.net import NetworkInfo, collect_network_info, wait_for_public_ip
 
 
 QUIT_KEY = "quit"
 HELP_KEY = "help"
 
+#: Upper bound for the public IP lookup in one shot mode.
+ONCE_PUBLIC_IP_WAIT = 1.5
+
 
 def run_app(args: argparse.Namespace) -> int:
     console = Console()
     if args.once:
-        console.print(_build_current_snapshot(args, console=console))
+        network_info = _collect_network(args)
+        if network_info is not None:
+            public_ipv4 = wait_for_public_ip(ONCE_PUBLIC_IP_WAIT)
+            if public_ipv4 and network_info.public_ipv4 is None:
+                network_info = replace(network_info, public_ipv4=public_ipv4)
+        console.print(_build_current_snapshot(args, console=console, network_info=network_info))
         return 0
 
     refresh = _refresh_interval(args.refresh)
@@ -51,19 +61,30 @@ def run_app(args: argparse.Namespace) -> int:
         return 0
 
 
+def _collect_network(args: argparse.Namespace) -> NetworkInfo | None:
+    """Collect the network panel data unless the panel is disabled."""
+    if getattr(args, "no_network", False):
+        return None
+    return collect_network_info()
+
+
 def _build_current_snapshot(
     args: argparse.Namespace,
     console: Console | None = None,
     show_help: bool = False,
+    network_info: NetworkInfo | None = None,
 ):
     cpu_info = None if args.no_cpu else collect_cpu_info()
     gpu_info = collect_gpu_info(include_processes=False)
+    if network_info is None:
+        network_info = _collect_network(args)
     terminal_width = console.size.width if console else None
     terminal_height = console.size.height if console else None
     return build_snapshot(
         args=args,
         cpu_info=cpu_info,
         gpu_info=gpu_info,
+        network_info=network_info,
         show_help=show_help,
         terminal_width=terminal_width,
         terminal_height=terminal_height,
