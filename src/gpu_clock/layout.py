@@ -36,6 +36,12 @@ COMPACT_ROW_ORDER = ("If", "IPv4", "Up", "Down", "Public", "Sent", "Recv", "IPv6
 #: addresses come last.
 NETWORK_ROW_PRIORITY = ("If", "IPv4", "Up", "Down", "Public", "Sent", "IPv6", "Pub6")
 
+#: The rows that are shown in every panel, whatever the height is (R4-4).
+NETWORK_MANDATORY_ROWS = ("If", "IPv4", "Up", "Down")
+
+#: The marker that shows that a row did not fit into the panel (R4-4).
+NETWORK_MISSING_MARKER = "…"
+
 #: Reserved width of the rate rows. The layout must not depend on the value of
 #: the current rate, ``9.9 KB/s`` must not move the panel (R2-4).
 NETWORK_RATE_VALUE_WIDTH = 12
@@ -355,23 +361,51 @@ def _network_panel(
     height: int | None = None,
     width: int | None = None,
 ) -> Panel:
+    """The Network panel with the addresses, the rates and the counters.
+
+    Nothing disappears silently (R4-4): a row that does not fit is left out
+    as a whole and leaves a "..." marker behind, a secondary interface that
+    does not fit is folded into the "+N more" row.
+    """
     panel_height = height if height is not None else _panel_height(compact)
-    available_rows = max(1, panel_height - 2)
-    content_width = (width - 2) if width else 0
+    budget = max(1, panel_height - 2)
+    content_width = (width - 4) if width else 0
 
     order = COMPACT_ROW_ORDER if compact else NETWORK_ROWS
-    rows = _network_items(network_info, order)
-    label_width = max((len(label) for label, _value, _style in rows), default=0)
+    rows = _network_rows(network_info, order)
+    extras = _network_extra_rows(network_info)
+    label_width = max((len(label) for label, _value, _style in rows + extras), default=0)
     value_width = _network_value_width(network_info, order)
-    if compact:
-        # The compact panel keeps one field per row and folds the other rows.
-        pairs = 1
-    else:
+
+    column = _value_column_width(content_width, label_width, 1)
+    heights = {label: _value_height(value, column) for label, value, _style in rows}
+    extra_heights = [_value_height(value, column) for _name, value, _style in extras]
+    folded = any(height > 1 for height in heights.values()) or any(
+        height > 1 for height in extra_heights
+    )
+
+    pairs = 1
+    if not compact and not folded:
+        # Every value is short, the rows may share a line.
         pairs = _network_pair_count(
-            content_width, label_width + value_width, len(rows), available_rows
+            content_width, label_width + value_width, len(rows) + len(extras), budget
+        )
+        if -(-(len(rows) + len(extras)) // pairs) > budget:
+            pairs = 1
+
+    if pairs > 1:
+        items = _network_items(rows, extras, order, budget * pairs)
+    else:
+        items = _fit_network_rows(
+            rows,
+            extras,
+            order,
+            heights,
+            extra_heights,
+            budget,
+            network_info.extra_interfaces,
         )
 
-    items = _network_items(network_info, order, limit=available_rows * pairs)
     table = Table.grid(expand=True, padding=(0, 1))
     for _ in range(pairs):
         table.add_column(no_wrap=True)
@@ -387,6 +421,42 @@ def _network_panel(
         cells.extend(Text("") for _ in range(pairs * 2 - len(cells)))
         table.add_row(*cells)
     return Panel(table, title="Network", box=box.SQUARE, height=panel_height)
+
+
+def _value_column_width(content_width: int, label_width: int, pairs: int) -> int:
+    """The width of a value column inside the panel."""
+    if content_width <= 0:
+        return 0
+    if pairs <= 1:
+        return max(1, content_width - label_width - 1)
+    padding = 2 * pairs - 1
+    return max(1, (content_width - pairs * label_width - padding) // pairs)
+
+
+def _value_height(value: str, column: int) -> int:
+    """The number of lines a value needs inside a column of that width.
+
+    The value folds at the spaces, a word that is longer than the column is
+    broken up. The number is the height of the rendered row (R4-4).
+    """
+    if column <= 0:
+        return 1
+    lines = 0
+    current = 0
+    for word in value.split(" "):
+        if current == 0:
+            current = len(word)
+        elif current + 1 + len(word) <= column:
+            current += 1 + len(word)
+        else:
+            lines += 1
+            current = len(word)
+        while current > column:
+            lines += 1
+            current -= column
+    if current:
+        lines += 1
+    return max(1, lines)
 
 
 def _network_pair_count(
@@ -411,46 +481,36 @@ def _network_pair_count(
     return pairs
 
 
-def _network_items(
+def _network_rows(
     network_info: NetworkInfo,
     order: tuple[str, ...],
-    limit: int | None = None,
 ) -> list[tuple[str, str, str]]:
-    """The panel rows in display order, optionally folded to a row budget."""
+    """The rows of the requirements, the secondary interfaces are not part of them."""
     visible = tuple(
         label
         for label in order
         if label != "Pub6" or network_info.public_ipv6
     )
-    rows = [_network_row(network_info, label) for label in visible]
-    extras = [
+    return [_network_row(network_info, label) for label in visible]
+
+
+def _network_extra_rows(network_info: NetworkInfo) -> list[tuple[str, str, str]]:
+    """The secondary interfaces, they are folded into "+N more" when needed."""
+    return [
         (interface.name, interface.ipv4 or interface.ipv6 or "N/A", "cyan")
         for interface in network_info.interfaces[1:]
     ]
-    if network_info.extra_interfaces:
-        extras.append((f"+{network_info.extra_interfaces} more", "", "dim"))
-
-    if limit is None:
-        return rows + extras
-    if len(rows) > limit:
-        return _select_network_rows(rows, visible, limit)
-    return rows + extras[: max(0, limit - len(rows))]
 
 
-def _select_network_rows(
+def _network_items(
     rows: list[tuple[str, str, str]],
+    extras: list[tuple[str, str, str]],
     order: tuple[str, ...],
     limit: int,
 ) -> list[tuple[str, str, str]]:
-    """Keep the rows that fit into the limit, the most important ones first.
-
-    The rows are picked by priority (``If``/``IPv4``/``Up``/``Down`` are never
-    dropped) but they are rendered in the display order of the requirements.
-    The ``Sent``/``Recv`` pair is never split (R2-5).
-    """
+    """The rows that fit into the item limit, the short values of a wide panel."""
     by_label = dict(zip(order, rows))
-    keep: list[str] = []
-    used = 0
+    keep, used = [], 0
     for label in NETWORK_ROW_PRIORITY:
         if label not in by_label:
             continue
@@ -459,7 +519,117 @@ def _select_network_rows(
             continue
         keep.extend(group)
         used += len(group)
-    return [by_label[label] for label in order if label in keep]
+    items = [by_label[label] for label in order if label in keep]
+    free = limit - used
+    shown = []
+    for extra in extras:
+        if free <= 0:
+            break
+        shown.append(extra)
+        free -= 1
+    hidden = len(extras) - len(shown)
+    if hidden:
+        items.append((f"+{hidden} more", "", "dim"))
+    return items
+
+
+def _fit_network_rows(
+    rows: list[tuple[str, str, str]],
+    extras: list[tuple[str, str, str]],
+    order: tuple[str, ...],
+    heights: dict[str, int],
+    extra_heights: list[int],
+    budget: int,
+    hidden_count: int,
+) -> list[tuple[str, str, str]]:
+    """Pick the rows that fit into the panel without losing a field (R4-4).
+
+    ``If``/``IPv4``/``Up``/``Down`` are always kept. A row that does not fit
+    is left out as a whole and leaves a "..." marker behind, a secondary
+    interface that does not fit is folded into the "+N more" row.
+    """
+    by_label = dict(zip(order, rows))
+
+    def select(limit: int) -> tuple[list[str], list[str], int]:
+        chosen: list[str] = []
+        dropped: list[str] = []
+        used = 0
+        for label in NETWORK_ROW_PRIORITY:
+            if label not in by_label:
+                continue
+            group = ("Sent", "Recv") if label == "Sent" else (label,)
+            # The pair shares a label, the values are on their own lines.
+            group_height = sum(heights[item] for item in group if item in heights)
+            if label in NETWORK_MANDATORY_ROWS or used + group_height <= limit:
+                chosen.extend(item for item in group if item in heights)
+                used += group_height
+            else:
+                dropped.extend(item for item in group if item in by_label)
+                # The marker of the dropped row needs a line of its own.
+                limit -= 1
+        return chosen, dropped, used
+
+    chosen, dropped, used = select(budget)
+    marker = 1 if dropped else 0
+    free = budget - used - marker
+    extras_height = sum(extra_heights)
+
+    if extras_height + (1 if hidden_count else 0) <= free:
+        # Every secondary interface fits, no "+N more" row is needed.
+        selected = [(by_label[label], heights[label]) for label in order if label in chosen]
+        selected.extend((extra, extra_heights[index]) for index, extra in enumerate(extras))
+        if hidden_count:
+            selected.append(((f"+{hidden_count} more", "", "dim"), 1))
+        if dropped:
+            selected.append(((NETWORK_MISSING_MARKER, "", "dim"), 1))
+        return _clamp_network_items(selected, budget)
+
+    # The "+N more" row is needed, the rows are fitted again with a reserve
+    # for it and for the marker of a dropped row.
+    chosen, dropped, used = select(budget - 2)
+    marker = 1 if dropped else 0
+    free = budget - used - marker - 1
+
+    shown: list[tuple[str, str, str]] = []
+    shown_heights: list[int] = []
+    for index, extra in enumerate(extras):
+        height = extra_heights[index]
+        if height > free:
+            break
+        shown.append(extra)
+        shown_heights.append(height)
+        free -= height
+    hidden = len(extras) - len(shown) + hidden_count
+
+    selected = [(by_label[label], heights[label]) for label in order if label in chosen]
+    selected.extend(zip(shown, shown_heights))
+    if hidden:
+        selected.append(((f"+{hidden} more", "", "dim"), 1))
+    if dropped:
+        selected.append(((NETWORK_MISSING_MARKER, "", "dim"), 1))
+    return _clamp_network_items(selected, budget)
+
+
+def _clamp_network_items(
+    selected: list[tuple[tuple[str, str, str], int]],
+    budget: int,
+) -> list[tuple[str, str, str]]:
+    """Make sure the panel content is never taller than the panel.
+
+    The estimate of the row height must be right, the clamp is the safety net
+    that keeps a field from being cut off by the border (R4-4).
+    """
+    total = sum(height for _item, height in selected)
+    while total > budget and len(selected) > 1:
+        item, height = selected.pop()
+        total -= height
+        if item[0] in (NETWORK_MISSING_MARKER,) or item[0].endswith(" more"):
+            # The marker and the counter stay, they report the loss.
+            selected.append((item, height))
+            total += height
+            break
+    return [item for item, _height in selected]
+
 
 def _network_row(network_info: NetworkInfo, label: str) -> tuple[str, str, str]:
     primary = network_info.primary

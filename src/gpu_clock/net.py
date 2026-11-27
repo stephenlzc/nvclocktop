@@ -14,7 +14,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import ipaddress
 import platform
-import re
 import socket
 import subprocess
 import threading
@@ -41,12 +40,6 @@ PUBLIC_IP_TIMEOUT_SECONDS = 2.0
 DEFAULT_INTERFACE_TTL_SECONDS = 5.0
 #: Timeout of the background default route lookup.
 DEFAULT_INTERFACE_TIMEOUT_SECONDS = 0.2
-#: How long the physical link states stay valid.
-LINK_STATE_TTL_SECONDS = 5.0
-#: Timeout of the background link state probe.
-LINK_STATE_TIMEOUT_SECONDS = 0.2
-#: How long the first link state detection may delay a tick (R3-3).
-LINK_STATE_WAIT_SECONDS = 0.3
 #: Maximum number of interfaces rendered in the panel (FR-1.6).
 MAX_INTERFACES = 3
 
@@ -232,11 +225,12 @@ class _PublicIPCache:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._value: str | None = None
-        self._attempted_at: float = 0.0
+        self._attempted_at: float | None = None
         self._succeeded = False
         self._in_flight = False
         self._blocked = False
         self._generation = 0
+        self._force = False
         self._completed = threading.Event()
 
     def cached(self) -> str | None:
@@ -253,23 +247,28 @@ class _PublicIPCache:
 
         The generation is raised, an answer that is already on its way
         belongs to the previous generation and must not be stored (R3-4).
+        The running lookup is released as well, so that a new one may start
+        right away when the interface comes back (R4-5).
         """
         with self._lock:
             self._value = None
             self._blocked = True
             self._generation += 1
+            self._in_flight = False
+            self._force = True
 
     def unblock(self) -> None:
-        """Allow the lookup again, a usable interface is back (R3-4).
+        """Allow the lookup again, a usable interface is back (R4-5).
 
-        The lookup starts right away, the success TTL of the previous run
-        must not keep the address empty for another ten minutes.
+        The lookup starts right away: the TTL of the previous run must not
+        keep the address empty for another ten minutes. The flag survives
+        until the lookup really starts, the TTL must not swallow it.
         """
         with self._lock:
             if not self._blocked:
                 return
             self._blocked = False
-            self._attempted_at = 0.0
+            self._force = True
 
     def start_refresh(self, now: float) -> None:
         """Start a background lookup when the cached answer is due for a refresh."""
@@ -277,17 +276,27 @@ class _PublicIPCache:
             if self._in_flight or self._blocked:
                 return
             interval = PUBLIC_IP_TTL_SECONDS if self._succeeded else PUBLIC_IP_RETRY_SECONDS
-            if now - self._attempted_at < interval:
+            if (
+                not self._force
+                and self._attempted_at is not None
+                and now - self._attempted_at < interval
+            ):
+                # ``_attempted_at`` is None as long as no lookup ever ran, that
+                # must not be read as "requested a moment ago" (R4-5).
                 return
             self._in_flight = True
             self._attempted_at = now
             self._generation += 1
             generation = self._generation
-            self._completed.clear()
+            self._force = False
+            # Every lookup gets its own event: a stale answer must not
+            # release the waiter of the current lookup (R4-5).
+            self._completed = threading.Event()
+            completed = self._completed
 
         thread = threading.Thread(
             target=self._worker,
-            args=(generation,),
+            args=(generation, completed),
             name="nvclocktop-public-ip",
             daemon=True,
         )
@@ -297,33 +306,34 @@ class _PublicIPCache:
             # The thread could not be started, the next tick may try again.
             with self._lock:
                 self._in_flight = False
-                self._attempted_at = 0.0
+                self._attempted_at = now - interval
 
     def wait(self, timeout: float) -> str | None:
         """Wait for a running lookup to finish and return the cached address."""
-        self._completed.wait(timeout)
+        with self._lock:
+            completed = self._completed
+        completed.wait(timeout)
         return self.cached()
 
-    def _worker(self, generation: int) -> None:
+    def _worker(self, generation: int, completed: threading.Event) -> None:
         try:
             value = _fetch_public_ip()
         except Exception:  # noqa: BLE001 - a worker must never raise
             value = None
         try:
             with self._lock:
-                self._in_flight = False
-                if generation != self._generation:
-                    # The interface went away while the answer was on its way,
-                    # the answer belongs to an older generation (R3-4).
-                    return
-                if value:
-                    self._value = value
-                    self._succeeded = True
-                elif self._succeeded:
-                    # Keep the previous value but retry sooner than the full TTL.
-                    self._succeeded = False
+                if generation == self._generation:
+                    self._in_flight = False
+                    if value:
+                        self._value = value
+                        self._succeeded = True
+                    elif self._succeeded:
+                        # Keep the previous value but retry sooner than the full TTL.
+                        self._succeeded = False
         finally:
-            self._completed.set()
+            # The event of a stale lookup belongs to an older generation, the
+            # waiter of the current lookup must not be released by it (R4-5).
+            completed.set()
 
 
 class _DefaultInterfaceResolver:
@@ -374,6 +384,11 @@ class _DefaultInterfaceResolver:
             with self._lock:
                 self._pending = None
 
+        # The authoritative lookup runs on the TTL, also when the cheap lookup
+        # has no answer. Otherwise an old answer would stay forever (R4-5).
+        if stale and not in_flight:
+            self._start_refresh()
+
         if quick:
             return quick
         if last_good and _interface_is_up(last_good):
@@ -385,9 +400,6 @@ class _DefaultInterfaceResolver:
                 return cached
             # The cached interface is gone: drop it right away.
             self._invalidate(cached)
-
-        if stale and not in_flight:
-            self._start_refresh()
 
         with self._lock:
             return self._name
@@ -424,79 +436,9 @@ class _DefaultInterfaceResolver:
             self._checked_at = time.monotonic()
 
 
-class _LinkStateProbe:
-    """Keeps the physical link state of the interfaces out of the refresh loop.
-
-    macOS reports the carrier state in ``ifconfig -a`` (``status: active`` and
-    ``media:``), Linux in ``ip -o link show`` (``state UP``). Both commands run
-    in a background thread with a short timeout, the refresh loop only reads
-    the cached result (R2-3).
-
-    An interface that the probe does not know is "unknown", never "down": a
-    broken output must not hide a working interface (R3-7).
-    """
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._states: dict[str, bool] = {}
-        self._checked_at: float = 0.0
-        self._in_flight = False
-        self._ready = threading.Event()
-
-    def states(self) -> dict[str, bool]:
-        """Return the cached link states, refreshing them in the background."""
-        now = time.monotonic()
-        with self._lock:
-            stale = (now - self._checked_at) >= LINK_STATE_TTL_SECONDS
-            in_flight = self._in_flight
-        if stale and not in_flight:
-            self._start_refresh()
-        with self._lock:
-            return dict(self._states)
-
-    def ensure_started(self) -> None:
-        """Start the first detection round, it runs in the background."""
-        self._start_refresh()
-
-    def wait_for_first_result(self, timeout: float) -> bool:
-        """Wait for the first detection round, ``False`` on a timeout.
-
-        The caller may wait a moment for the carrier state, the command
-        itself always runs in the background thread (R3-3).
-        """
-        return self._ready.wait(timeout)
-
-    def _start_refresh(self) -> None:
-        with self._lock:
-            if self._in_flight:
-                return
-            self._in_flight = True
-        thread = threading.Thread(target=self._worker, name="nvclocktop-link-state", daemon=True)
-        try:
-            thread.start()
-        except RuntimeError:
-            # The thread could not be started, the next tick may try again.
-            with self._lock:
-                self._in_flight = False
-            self._ready.set()
-
-    def _worker(self) -> None:
-        try:
-            states = _detect_link_states()
-        except Exception:  # noqa: BLE001 - a worker must never raise
-            states = None
-        with self._lock:
-            self._in_flight = False
-            if states is not None:
-                self._states = states
-            self._checked_at = time.monotonic()
-        self._ready.set()
-
-
 _RATE_TRACKER = _RateTracker()
 _PUBLIC_IP = _PublicIPCache()
 _DEFAULT_INTERFACE_RESOLVER = _DefaultInterfaceResolver()
-_LINK_STATE_PROBE = _LinkStateProbe()
 
 
 def collect_network_info() -> NetworkInfo:
@@ -508,14 +450,10 @@ def collect_network_info() -> NetworkInfo:
     except Exception as exc:  # noqa: BLE001 - degrade instead of breaking the render loop
         error = f"traffic counters unavailable: {exc}"
 
-    # The carrier state is read by a background thread, the first tick waits a
-    # moment for it, the other ticks read the cached result (R3-3).
-    link_states, probe_answered = _link_states()
-
     interfaces: tuple[InterfaceInfo, ...] = ()
     extra_interfaces = 0
     try:
-        interfaces, extra_interfaces = _collect_interfaces(link_states, probe_answered)
+        interfaces, extra_interfaces = _collect_interfaces()
     except Exception as exc:  # noqa: BLE001 - degrade instead of breaking the render loop
         error = f"interface collection failed: {exc}"
 
@@ -571,32 +509,16 @@ def wait_for_public_ip(timeout: float = 1.5) -> str | None:
     return _PUBLIC_IP.wait(timeout)
 
 
-def _link_states() -> tuple[dict[str, bool], bool]:
-    """The carrier states of the interfaces and whether the probe answered.
+def _collect_interfaces() -> tuple[tuple[InterfaceInfo, ...], int]:
+    """Return the displayed interfaces and the number of hidden ones.
 
-    The first detection round runs in the background thread, the caller may
-    wait a moment for it. The wait is bounded, a slow or missing command
-    never blocks the refresh loop for long (R3-3).
+    The rule is simple and synchronous, no helper command runs in the refresh
+    loop (R4-2, R4-3): an interface is online when it is up and owns a usable
+    address.
     """
-    probe = _LINK_STATE_PROBE
-    starter = getattr(probe, "ensure_started", None)
-    if starter is not None:
-        starter()
-    waiter = getattr(probe, "wait_for_first_result", None)
-    answered = True if waiter is None else bool(waiter(LINK_STATE_WAIT_SECONDS))
-    return probe.states(), answered
-
-
-def _collect_interfaces(
-    link_states: dict[str, bool] | None = None,
-    probe_answered: bool = True,
-) -> tuple[tuple[InterfaceInfo, ...], int]:
-    """Return the displayed interfaces and the number of hidden ones."""
     default_name = _default_interface()
     addresses = psutil.net_if_addrs()
     stats = psutil.net_if_stats()
-    if link_states is None:
-        link_states = _LINK_STATE_PROBE.states()
 
     candidates: list[InterfaceInfo] = []
     for name, entries in addresses.items():
@@ -611,8 +533,8 @@ def _collect_interfaces(
         ipv6 = _best_ipv6(entries)
         if ipv4 is None and ipv6 is None:
             continue
-        if not _interface_is_online(name, ipv4, ipv6, link_states, probe_answered):
-            # The carrier is down, the interface must not be shown (R2-3).
+        if not _interface_is_online_by_address(ipv4, ipv6):
+            # No usable address, the interface must not be shown (R4-3).
             continue
         candidates.append(
             InterfaceInfo(name=name, ipv4=ipv4, ipv6=ipv6, is_default=name == default_name)
@@ -650,37 +572,13 @@ def _is_virtual_interface(name: str) -> bool:
     return any(lowered.startswith(prefix) for prefix in VIRTUAL_INTERFACE_PREFIXES)
 
 
-def _interface_is_online(
-    name: str,
-    ipv4: str | None,
-    ipv6: str | None,
-    link_states: dict[str, bool],
-    probe_answered: bool = True,
-) -> bool:
-    """Whether the interface may be shown as an active interface (R2-3, R3-3).
-
-    The background probe is authoritative for the interfaces it knows: an
-    interface whose carrier is down is never shown, not even when it still
-    owns an IPv4 address.
-
-    An interface the probe does not know falls back to the address
-    heuristic. While the first detection round is still running the verdict
-    is unknown, an unknown carrier must not be read as "no interface".
-    """
-    state = link_states.get(name)
-    if state is not None:
-        return state
-    if not probe_answered:
-        return True
-    return _interface_is_online_by_address(ipv4, ipv6)
-
-
 def _interface_is_online_by_address(ipv4: str | None, ipv6: str | None) -> bool:
-    """Heuristic used when the link state probe is unavailable.
+    """Whether the addresses of an interface are usable (R4-3).
 
     An interface with a link local IPv6 address and without an IPv4 address
     has no usable carrier on macOS (the Thunderbolt ports report ``isup`` but
-    only carry ``fe80::``), so it is not an active interface.
+    only carry ``fe80::``), so it is not an active interface and does not
+    show up in the panel.
     """
     if ipv4:
         return True
@@ -691,81 +589,6 @@ def _interface_is_online_by_address(ipv4: str | None, ipv6: str | None) -> bool:
     except ValueError:
         return False
     return not parsed.is_link_local
-
-
-def _detect_link_states() -> dict[str, bool] | None:
-    """Read the carrier state of every interface, ``None`` when unavailable."""
-    system = platform.system()
-    if system == "Darwin":
-        output = _run_helper_command(["ifconfig", "-a"], LINK_STATE_TIMEOUT_SECONDS)
-        if output is None:
-            return None
-        return _parse_macos_link_states(output)
-    if system == "Linux":
-        output = _run_helper_command(["ip", "-o", "link", "show"], LINK_STATE_TIMEOUT_SECONDS)
-        if output is None:
-            return None
-        return _parse_linux_link_states(output)
-    return None
-
-
-def _parse_macos_link_states(output: str) -> dict[str, bool]:
-    """Parse ``ifconfig -a`` into a mapping of interface name to carrier state.
-
-    A port without a cable reports ``media: none`` and ``status: inactive``,
-    a working port reports ``status: active``. Only an interface with a
-    known status is part of the result, a broken line must not hide a
-    working interface (R3-7).
-    """
-    states: dict[str, bool] = {}
-    name: str | None = None
-    active: bool | None = None
-    media_ok = True
-
-    for line in output.splitlines():
-        if line[:1].strip() and "flags=" in line:
-            # A new interface block starts, the previous one is complete.
-            if name is not None and active is not None:
-                states[name] = active and media_ok
-            name = line.split(":", 1)[0].strip()
-            active = None
-            media_ok = True
-            continue
-        if name is None:
-            continue
-        stripped = line.strip()
-        if stripped.startswith("status:"):
-            active = stripped.split(":", 1)[1].strip() == "active"
-        elif stripped.startswith("media:"):
-            media_ok = stripped.split(":", 1)[1].strip() != "none"
-    if name is not None and active is not None:
-        states[name] = active and media_ok
-    return states
-
-
-def _parse_linux_link_states(output: str) -> dict[str, bool]:
-    """Parse ``ip -o link show`` into a mapping of interface name to carrier state.
-
-    ``state UP`` is an active carrier, ``state DOWN`` (and the similar
-    states) is a port without a cable. Every other state is unknown and
-    therefore not part of the result (R3-7).
-    """
-    states: dict[str, bool] = {}
-    for line in output.splitlines():
-        _number, _, rest = line.partition(":")
-        name, _, rest = rest.partition(":")
-        name = name.strip()
-        if not name:
-            continue
-        match = re.search(r"\bstate\s+(\S+)", rest)
-        if not match:
-            continue
-        state = match.group(1).upper()
-        if state == "UP":
-            states[name] = True
-        elif state in ("DOWN", "NOTPRESENT", "LOWERLAYERDOWN"):
-            states[name] = False
-    return states
 
 
 def _run_helper_command(args: list[str], timeout: float) -> str | None:

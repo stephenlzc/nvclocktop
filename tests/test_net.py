@@ -9,6 +9,7 @@ import importlib.util
 import io
 import os
 import pathlib
+import re
 import signal
 import socket
 import subprocess
@@ -22,7 +23,7 @@ import urllib.request
 import pytest
 from rich.console import Console
 
-from gpu_clock import net
+from gpu_clock import layout, net
 from gpu_clock.cpu import CpuInfo
 from gpu_clock.gpu import GpuInfo, GpuSummary
 from gpu_clock.layout import build_snapshot
@@ -131,16 +132,6 @@ class _FakeOpener:
         return self._responder(request, timeout)
 
 
-class _StubLinkStateProbe:
-    """A link state probe that never runs a command."""
-
-    def __init__(self, states: dict[str, bool] | None = None) -> None:
-        self._states = states or {}
-
-    def states(self) -> dict[str, bool]:
-        return dict(self._states)
-
-
 def _install_fake_opener(monkeypatch, responder) -> _FakeOpener:
     """Replace the module private opener and return it."""
     opener = _FakeOpener(responder)
@@ -165,7 +156,6 @@ def _clean_caches(monkeypatch):
     monkeypatch.setattr(net, "_PUBLIC_IP", net._PublicIPCache())
     monkeypatch.setattr(net, "_RATE_TRACKER", net._RateTracker())
     monkeypatch.setattr(net, "_DEFAULT_INTERFACE_RESOLVER", net._DefaultInterfaceResolver())
-    monkeypatch.setattr(net, "_LINK_STATE_PROBE", _StubLinkStateProbe())
     clock = _Clock()
     monkeypatch.setattr(net.time, "monotonic", clock)
     return clock
@@ -568,13 +558,14 @@ def test_interfaces_are_capped_at_three_and_report_the_rest(monkeypatch):
 
 
 def test_ipv6_only_interfaces_are_listed_as_extra_interfaces(monkeypatch):
+    """A port with a global IPv6 address is an interface (R4-3)."""
     monkeypatch.setattr(
         net.psutil,
         "net_if_addrs",
         lambda: _addresses(
             {
                 "en0": [(socket.AF_INET, "192.168.31.51")],
-                "en5": [(socket.AF_INET6, "fe80::5%en5")],
+                "en5": [(socket.AF_INET6, "2408:8207:2c1e:9f2b::5%en5")],
             }
         ),
     )
@@ -586,13 +577,11 @@ def test_ipv6_only_interfaces_are_listed_as_extra_interfaces(monkeypatch):
         },
     )
     monkeypatch.setattr(net, "_default_interface", lambda: "en0")
-    # the carrier of en5 is up, the background probe knows it
-    monkeypatch.setattr(net, "_LINK_STATE_PROBE", _StubLinkStateProbe({"en5": True}))
 
     interfaces, extra = net._collect_interfaces()
 
     assert [interface.name for interface in interfaces] == ["en0", "en5"]
-    assert interfaces[1].ipv6 == "fe80::5"
+    assert interfaces[1].ipv6 == "2408:8207:2c1e:9f2b::5"
     assert extra == 0
 
 
@@ -761,6 +750,23 @@ def _panel_lines(rendered: str, title: str) -> list[str]:
 def _panel_content(rendered: str, title: str) -> list[str]:
     """The content rows of a panel without the border padding."""
     return [line.strip().strip("│").strip() for line in _panel_lines(rendered, title)[1:-1]]
+
+
+def _panel_cell(rendered: str, title: str) -> list[str]:
+    """The content lines of the panel column, the other panels removed (R4-7).
+
+    The panels stand next to each other in one row, the borders of the panel
+    cut out its own column. A search over the whole row would find the value
+    of a neighbour panel.
+    """
+    lines = _panel_lines(rendered, title)
+    if not lines:
+        return []
+    top = lines[0]
+    title_index = top.index(title)
+    left = top.rindex("┌", 0, title_index)
+    right = top.index("┐", title_index)
+    return [line[left + 1 : right].strip() for line in lines[1:-1]]
 
 
 def _panel_text(rendered: str, title: str) -> str:
@@ -1156,6 +1162,25 @@ def test_long_ipv6_is_rendered_completely(width, height):
     assert not any("…" in line for line in network_lines)
 
 
+def _assert_panels_keep_their_values(rendered: str) -> None:
+    """The CPU and the GPU panel keep their own values (R4-7).
+
+    Every value is searched in its own panel column, a neighbour panel must
+    not make the check pass.
+    """
+    cpu_content = _panel_cell(rendered, "CPU")
+    assert cpu_content, "the CPU panel is missing"
+    assert not any("…" in line for line in cpu_content)
+    assert any("12.3/24.0 GiB" in line for line in cpu_content)
+    assert any("42%" in line for line in cpu_content)
+
+    gpu_content = _panel_cell(rendered, "GPU")
+    assert gpu_content, "the GPU panel is missing"
+    assert not any("…" in line for line in gpu_content)
+    assert any("Apple M4 Pro" in line for line in gpu_content)
+    assert any("4096 / 12288 MiB" in line for line in gpu_content)
+
+
 @pytest.mark.parametrize(("width", "height"), [(140, 40), (100, 40), (100, 30)])
 def test_cpu_and_gpu_panels_are_not_squeezed_by_the_network_panel(width, height):
     with_network = _snapshot_text(_long_ipv6_network_info(), width, height)
@@ -1163,20 +1188,87 @@ def test_cpu_and_gpu_panels_are_not_squeezed_by_the_network_panel(width, height)
 
     assert "Network" not in without_network
 
-    # R3-5: the three panels share the row from 100 columns on, the CPU and the
-    # GPU panel give their room to the values instead of cutting them off.
-    for title in ("CPU", "GPU"):
-        content = _panel_content(with_network, title)
-        assert content, f"the {title} panel is missing"
-        assert not any("…" in line for line in content)
+    # R3-5/R4-7: the three panels share the row from 100 columns on, the CPU
+    # and the GPU panel give their room to the values instead of cutting them
+    # off.
+    _assert_panels_keep_their_values(with_network)
 
-    cpu_content = _panel_content(with_network, "CPU")
-    assert any("12.3/24.0 GiB" in line for line in cpu_content)
-    assert any("42%" in line for line in cpu_content)
 
-    gpu_content = _panel_content(with_network, "GPU")
-    assert any("Apple M4 Pro" in line for line in gpu_content)
-    assert any("4096 / 12288 MiB" in line for line in gpu_content)
+@pytest.mark.parametrize(("width", "height"), [(140, 40), (100, 40), (100, 30)])
+def test_the_panel_check_fails_for_a_broken_gpu_name(width, height):
+    """The negative control: a wrong GPU name must make the check fail (R4-7)."""
+    rendered = _snapshot_text(
+        _long_ipv6_network_info(), width, height, gpu_name="BROKEN MODEL"
+    )
+
+    with pytest.raises(AssertionError):
+        _assert_panels_keep_their_values(rendered)
+
+
+# --- R4-4: no field of the panel disappears silently ------------------------
+
+
+PUBLIC_IPV6 = "2001:db8:abcd:1234:5678:abcd:5678:5678"
+
+
+def _worst_case_network_info() -> NetworkInfo:
+    """The worst case of the report: a long address, a public IPv6 and two
+    long secondary interfaces."""
+    return NetworkInfo(
+        interfaces=(
+            InterfaceInfo("en0", "192.168.31.51", LONG_IPV6, True),
+            InterfaceInfo("en1", None, LONG_IPV6, False),
+            InterfaceInfo("en2", None, LONG_IPV6, False),
+        ),
+        default_interface="en0",
+        public_ipv4="203.0.113.7",
+        public_ipv6=PUBLIC_IPV6,
+        upload_bps=1.2 * 1024 * 1024,
+        download_bps=5.6 * 1024 * 1024,
+        bytes_sent=12 * 1024**3,
+        bytes_recv=104 * 1024**3,
+        extra_interfaces=2,
+    )
+
+
+@pytest.mark.parametrize(("width", "height"), [(100, 40), (120, 40), (140, 40)])
+def test_the_network_panel_does_not_lose_a_field(width, height):
+    """No row is cut off, the hidden interfaces are counted (R4-4)."""
+    rendered = _snapshot_text(_worst_case_network_info(), width, height)
+    panel = _panel_cell(rendered, "Network")
+    content = _panel_lines(rendered, "Network")[1:-1]
+
+    # the panel content fits into the panel, the border cuts nothing off
+    assert len(content) <= layout._panel_height(False) - 2
+
+    # the core rows are always there
+    for label in ("If", "IPv4", "Up", "Down"):
+        assert any(line.startswith(label) for line in panel), f"{label} is missing"
+
+    joined = "".join(panel).replace(" ", "")
+
+    # every address in the panel is complete, a cut off address would leave a
+    # prefix of the address behind
+    for match in re.finditer("2001:", joined):
+        tail = joined[match.start() :]
+        assert tail.startswith(LONG_IPV6) or tail.startswith(PUBLIC_IPV6), (
+            f"an address is cut off: {tail[:20]}"
+        )
+
+    # the secondary interfaces are either shown completely or counted
+    shown_extras = [line for line in panel if line.startswith(("en1", "en2"))]
+    more_line = next((line for line in panel if line.startswith("+")), "")
+    if more_line:
+        count = int(re.search(r"\+(\d+) more", more_line).group(1))
+        assert count == (2 - len(shown_extras)) + 2
+    else:
+        assert len(shown_extras) == 2
+
+    # a row that did not fit leaves a marker behind
+    if PUBLIC_IPV6 in joined:
+        assert not any(line.strip() == layout.NETWORK_MISSING_MARKER for line in panel)
+    else:
+        assert any(line.strip() == layout.NETWORK_MISSING_MARKER for line in panel)
 
 
 # --- D3: without a usable interface nothing is reported ----------------------
@@ -1484,14 +1576,15 @@ def test_the_interfaces_without_a_carrier_are_not_displayed(monkeypatch):
     assert extra == 0
 
 
-def test_an_interface_with_an_active_carrier_is_displayed(monkeypatch):
+def test_an_interface_with_a_usable_address_is_displayed(monkeypatch):
+    """An interface that is up and has an address is displayed (R4-3)."""
     monkeypatch.setattr(
         net.psutil,
         "net_if_addrs",
         lambda: _addresses(
             {
                 "en0": [(socket.AF_INET, "192.168.31.51")],
-                "en5": [(socket.AF_INET6, "fe80::5%en5")],
+                "en5": [(socket.AF_INET6, "2408:8207:2c1e:9f2b::5%en5")],
             }
         ),
     )
@@ -1503,7 +1596,6 @@ def test_an_interface_with_an_active_carrier_is_displayed(monkeypatch):
         },
     )
     monkeypatch.setattr(net, "_default_interface", lambda: "en0")
-    monkeypatch.setattr(net, "_LINK_STATE_PROBE", _StubLinkStateProbe({"en5": True}))
 
     interfaces, extra = net._collect_interfaces()
 
@@ -1511,46 +1603,13 @@ def test_an_interface_with_an_active_carrier_is_displayed(monkeypatch):
     assert extra == 0
 
 
-def test_the_link_state_probe_parses_the_macos_output():
-    output = (
-        "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
-        "\tinet 192.168.31.51 netmask 0xffffff00 broadcast 192.168.31.255\n"
-        "\tmedia: autoselect\n"
-        "\tstatus: active\n"
-        "en4: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
-        "\tinet6 fe80::a08f:afff:fe8c:36a4%en4 prefixlen 64 scopeid 0x8 \n"
-        "\tmedia: none\n"
-        "\tstatus: inactive\n"
-    )
-
-    states = net._parse_macos_link_states(output)
-
-    assert states["en0"] is True
-    assert states["en4"] is False
+def _forbidden_run(args, **kwargs):
+    """A helper command that must not run inside the refresh loop."""
+    raise AssertionError(f"a helper command ran inside the refresh loop: {args}")
 
 
-def test_the_link_state_probe_parses_the_linux_output():
-    output = (
-        "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN mode DEFAULT\n"
-        "2: en0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc mq state UP mode DEFAULT\n"
-        "3: en4: <NO-CARRIER,BROADCAST,MULTICAST,UP> mtu 1500 qdisc noop state DOWN mode DEFAULT\n"
-    )
-
-    states = net._parse_linux_link_states(output)
-
-    assert states["en0"] is True
-    assert states["en4"] is False
-
-
-def test_the_link_state_probe_does_not_block_the_collection(monkeypatch):
-    def slow_run(args, **kwargs):
-        import time as time_module
-
-        time_module.sleep(0.04)
-        return subprocess.CompletedProcess(args, 0, "", "")
-
-    monkeypatch.setattr(net.subprocess, "run", slow_run)
-    monkeypatch.setattr(net.platform, "system", lambda: "Darwin")
+def _stub_machine(monkeypatch):
+    """A machine with one active interface, no helper command, no network."""
     monkeypatch.setattr(
         net.psutil,
         "net_if_addrs",
@@ -1562,12 +1621,28 @@ def test_the_link_state_probe_does_not_block_the_collection(monkeypatch):
         lambda: {"en0": type("Stat", (), {"isup": True})()},
     )
     monkeypatch.setattr(net, "_default_interface", lambda: "en0")
+    monkeypatch.setattr(net, "_fetch_public_ip", lambda: None)
 
-    started = time.monotonic()
+
+def test_the_collection_starts_no_helper_command(monkeypatch):
+    """No subprocess may run while the panel data is collected (R4-2)."""
+    monkeypatch.setattr(net.subprocess, "run", _forbidden_run)
+    _stub_machine(monkeypatch)
+
     net.collect_network_info()
-    elapsed = (time.monotonic() - started) * 1000
 
-    assert elapsed < 10, f"the collection waited {elapsed:.1f} ms"
+
+def test_the_cold_start_tick_stays_below_ten_milliseconds(monkeypatch):
+    """The first tick must not wait for a helper command (R4-2, AC-20)."""
+    monkeypatch.setattr(net.subprocess, "run", _forbidden_run)
+    _stub_machine(monkeypatch)
+
+    started = time.perf_counter()
+    info = net.collect_network_info()
+    elapsed = (time.perf_counter() - started) * 1000
+
+    assert [interface.name for interface in info.interfaces] == ["en0"]
+    assert elapsed < 10, f"the first tick took {elapsed:.1f} ms"
 
 
 # --- R3-1: the module must never kill a process it did not start -------------
@@ -1660,8 +1735,8 @@ def test_the_port_of_a_redirect_target_is_checked_before_the_request():
 # --- R3-3: the carrier state decides, an unknown state decides nothing -------
 
 
-def test_an_inactive_interface_with_an_ipv4_is_not_shown(monkeypatch):
-    """A port without a carrier stays hidden even with an IPv4 address (R3-3)."""
+def test_a_down_interface_with_an_ipv4_is_not_shown(monkeypatch):
+    """A port that psutil reports as down stays hidden (R4-3)."""
     monkeypatch.setattr(
         net.psutil,
         "net_if_addrs",
@@ -1670,10 +1745,9 @@ def test_an_inactive_interface_with_an_ipv4_is_not_shown(monkeypatch):
     monkeypatch.setattr(
         net.psutil,
         "net_if_stats",
-        lambda: {"en4": type("Stat", (), {"isup": True})()},
+        lambda: {"en4": type("Stat", (), {"isup": False})()},
     )
     monkeypatch.setattr(net, "_default_interface", lambda: None)
-    monkeypatch.setattr(net, "_LINK_STATE_PROBE", _StubLinkStateProbe({"en4": False}))
 
     interfaces, extra = net._collect_interfaces()
 
@@ -1681,7 +1755,8 @@ def test_an_inactive_interface_with_an_ipv4_is_not_shown(monkeypatch):
     assert extra == 0
 
 
-def test_an_inactive_interface_brings_no_public_address_and_no_rate(monkeypatch):
+def test_a_down_interface_brings_no_public_address_and_no_rate(monkeypatch):
+    """A port that is down brings neither a public address nor a rate (R4-3)."""
     monkeypatch.setattr(
         net.psutil,
         "net_if_addrs",
@@ -1690,10 +1765,9 @@ def test_an_inactive_interface_brings_no_public_address_and_no_rate(monkeypatch)
     monkeypatch.setattr(
         net.psutil,
         "net_if_stats",
-        lambda: {"en4": type("Stat", (), {"isup": True})()},
+        lambda: {"en4": type("Stat", (), {"isup": False})()},
     )
     monkeypatch.setattr(net, "_default_interface", lambda: None)
-    monkeypatch.setattr(net, "_LINK_STATE_PROBE", _StubLinkStateProbe({"en4": False}))
     monkeypatch.setattr(
         net.psutil,
         "net_io_counters",
@@ -1709,74 +1783,36 @@ def test_an_inactive_interface_brings_no_public_address_and_no_rate(monkeypatch)
     assert info.download_bps is None
 
 
-def test_a_pending_probe_does_not_read_as_no_interface(monkeypatch):
-    """A probe that has not answered yet must not hide a working port (R3-3)."""
+def test_a_link_local_only_interface_is_not_shown_and_does_not_count(monkeypatch):
+    """A port with only a link local address is not an interface (R4-3).
 
-    class _PendingProbe:
-        def states(self):
-            return {}
-
-        def ensure_started(self):
-            return None
-
-        def wait_for_first_result(self, timeout):
-            return False
-
-    monkeypatch.setattr(net, "_LINK_STATE_PROBE", _PendingProbe())
+    The Thunderbolt ports of the local machine report ``isup`` but carry only
+    ``fe80::``: they must not show up and must not fill the "+N more" row.
+    """
     monkeypatch.setattr(
         net.psutil,
         "net_if_addrs",
-        lambda: _addresses({"en7": [(socket.AF_INET6, "fe80::7%en7")]}),
+        lambda: _addresses(
+            {
+                "en0": [(socket.AF_INET, "192.168.31.51")],
+                "en4": [(socket.AF_INET6, "fe80::a08f:afff:fe8c:36a4%en4")],
+                "en5": [(socket.AF_INET6, "fe80::a08f:afff:fe8c:36a5%en5")],
+            }
+        ),
     )
     monkeypatch.setattr(
         net.psutil,
         "net_if_stats",
-        lambda: {"en7": type("Stat", (), {"isup": True})()},
+        lambda: {
+            name: type("Stat", (), {"isup": True})() for name in ("en0", "en4", "en5")
+        },
     )
-    monkeypatch.setattr(net, "_default_interface", lambda: None)
+    monkeypatch.setattr(net, "_default_interface", lambda: "en0")
 
-    info = net.collect_network_info()
+    interfaces, extra = net._collect_interfaces()
 
-    assert [interface.name for interface in info.interfaces] == ["en7"]
-    assert info.interfaces[0].ipv6 == "fe80::7"
-
-
-def test_a_broken_ifconfig_line_does_not_hide_an_interface():
-    output = (
-        "en7: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
-        "\tinet6 fe80::7%en7 prefixlen 64 scopeid 0x9 \n"
-        "notice: malformed\n"
-        "\tmedia: autoselect\n"
-        "\tstatus: active\n"
-    )
-
-    states = net._parse_macos_link_states(output)
-
-    assert states["en7"] is True
-    assert "notice" not in states
-
-
-def test_an_unknown_linux_state_is_not_a_carrier():
-    output = (
-        "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN mode DEFAULT\n"
-        "2: en0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc mq state UP mode DEFAULT\n"
-        "3: en4: <NO-CARRIER,BROADCAST,MULTICAST> mtu 1500 qdisc noop state DOWN mode DEFAULT\n"
-    )
-
-    states = net._parse_linux_link_states(output)
-
-    assert states["en0"] is True
-    assert states["en4"] is False
-    assert "lo" not in states
-
-
-def test_an_interface_without_a_status_is_unknown():
-    output = (
-        "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
-        "\tinet 192.168.31.51 netmask 0xffffff00\n"
-    )
-
-    assert net._parse_macos_link_states(output) == {}
+    assert [interface.name for interface in interfaces] == ["en0"]
+    assert extra == 0
 
 
 # --- R3-4: reconnect and generations ----------------------------------------
@@ -1864,6 +1900,100 @@ def test_the_route_probe_does_not_fall_back_to_the_old_interface(monkeypatch):
     assert resolver.name() == "en7"
 
 
+# --- R4-5: the public address and the default route come back ---------------
+
+
+def _wait_until(predicate, timeout: float = 2.0) -> bool:
+    """Wait for a background worker, the real clock is used on purpose."""
+    deadline = time.perf_counter() + timeout
+    while time.perf_counter() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return predicate()
+
+
+def test_the_first_lookup_is_not_swallowed_by_the_ttl(monkeypatch):
+    """A machine with a small uptime must still look the address up (R4-5)."""
+    calls: list[str] = []
+
+    def fake_open(request, timeout=None):
+        calls.append(request.full_url)
+        return _FakeResponse("203.0.113.7")
+
+    _install_fake_opener(monkeypatch, fake_open)
+    clock = _Clock(100.0)
+    monkeypatch.setattr(net.time, "monotonic", clock)
+
+    cache = net._PublicIPCache()
+    cache.start_refresh(clock())
+
+    assert cache.wait(2.0) == "203.0.113.7"
+    assert len(calls) == 1
+
+    # the success TTL still applies for the next lookup
+    cache.start_refresh(clock())
+    assert len(calls) == 1
+
+
+def test_a_reconnect_starts_a_new_lookup_while_the_old_one_is_running(monkeypatch):
+    """A running lookup must not block the one after the reconnect (R4-5)."""
+    release = threading.Event()
+    calls: list[str] = []
+
+    def fake_open(request, timeout=None):
+        calls.append(request.full_url)
+        release.wait(2.0)
+        return _FakeResponse("203.0.113.7")
+
+    _install_fake_opener(monkeypatch, fake_open)
+    clock = _Clock()
+    monkeypatch.setattr(net.time, "monotonic", clock)
+
+    cache = net._PublicIPCache()
+    cache.start_refresh(clock())  # the first lookup is still running
+    cache.block()  # the network is gone
+    cache.unblock()  # and back again
+    cache.start_refresh(clock())  # must start a second lookup
+    release.set()
+
+    assert cache.wait(2.0) == "203.0.113.7"
+    assert len(calls) == 2
+
+
+def test_the_route_worker_is_refreshed_on_the_ttl(monkeypatch):
+    """The authoritative lookup must run again after the TTL (R4-5)."""
+    clock = _Clock()
+    monkeypatch.setattr(net.time, "monotonic", clock)
+    calls: list[str] = []
+
+    def detect():
+        calls.append("detect")
+        return "en0"
+
+    monkeypatch.setattr(
+        net.psutil,
+        "net_if_stats",
+        lambda: {"en0": type("Stat", (), {"isup": True})()},
+    )
+    monkeypatch.setattr(net, "_detect_default_interface", detect)
+    monkeypatch.setattr(net, "_default_route_interface", lambda: None)
+
+    resolver = net._DefaultInterfaceResolver()
+
+    resolver.name()
+    assert _wait_until(lambda: len(calls) == 1)
+    assert resolver.name() == "en0"
+
+    # the cheap lookup has no answer, the last known good interface stays
+    assert resolver.name() == "en0"
+
+    # after the TTL the authoritative lookup runs again
+    clock.advance(net.DEFAULT_INTERFACE_TTL_SECONDS + 1)
+    resolver.name()
+    assert _wait_until(lambda: len(calls) == 2)
+
+
 # --- R3-7: a thread that does not start must not block the next tick --------
 
 
@@ -1887,7 +2017,3 @@ def test_a_failing_thread_start_resets_the_in_flight_flag(monkeypatch):
     resolver = net._DefaultInterfaceResolver()
     resolver._start_refresh()
     assert resolver._in_flight is False
-
-    probe = net._LinkStateProbe()
-    probe._start_refresh()
-    assert probe._in_flight is False
