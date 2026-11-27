@@ -43,7 +43,7 @@
 ```text
 ============================= test session starts ==============================
 platform darwin -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0
-rootdir: /Users/cong/Documents/AI_Project/gpu-clock
+rootdir: <project-root>
 configfile: pyproject.toml
 testpaths: tests
 collected 297 items
@@ -312,7 +312,7 @@ FINAL 603 elapsed 602.006 request_count 2 p50/p95/max ms 1.887 3.097 9.538 over_
 ```text
 ============================= test session starts ==============================
 platform darwin -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0
-rootdir: /Users/cong/Documents/AI_Project/gpu-clock
+rootdir: <project-root>
 configfile: pyproject.toml
 testpaths: tests
 collected 323 items
@@ -339,7 +339,7 @@ ruff_rc=0
 ```text
 ============================= test session starts ==============================
 platform darwin -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0
-rootdir: /Users/cong/Documents/AI_Project/gpu-clock
+rootdir: <project-root>
 configfile: pyproject.toml
 testpaths: tests
 collected 324 items
@@ -490,7 +490,7 @@ FINAL 604 elapsed 603.006 p50/p95/max_ms 3.095 5.436 7.06 ge10 0
 ```text
 ============================= test session starts ==============================
 platform darwin -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0
-rootdir: /Users/cong/Documents/AI_Project/gpu-clock
+rootdir: <project-root>
 configfile: pyproject.toml
 testpaths: tests
 collected 356 items
@@ -664,7 +664,7 @@ All checks passed!
 clean_ruff_rc=0
 ============================= test session starts ==============================
 platform darwin -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0
-rootdir: /Users/cong/Documents/AI_Project/gpu-clock
+rootdir: <project-root>
 configfile: pyproject.toml
 testpaths: tests
 collected 388 items
@@ -829,7 +829,7 @@ RUFF_RC=0
 | AC | 结论 | 证据 |
 |---|---|---|
 | AC-1 | 通过 | 干净树 100/120/140×40 及长 IPv6 fixture 均为 CPU/Network/GPU 同排方框。 |
-| AC-2 | 通过 | 逐帧 `IPv4 192.168.31.51` 同 `ipconfig getifaddr en0`。 |
+| AC-2 | 通过 | 逐帧 `IPv4 192.168.1.23` 同 `ipconfig getifaddr en0`。 |
 | AC-3 | 失败 | 真机 `route` 与帧均为 en0；离线边界权威切换至 en9 仍显示 en7（R5-1）。 |
 | AC-4 | 通过 | 真机只显示 en0；`test_interfaces_skip_loopback_down_and_virtual_devices` 覆盖 `lo`/`lo0` 和回环数据。 |
 | AC-5 | 通过 | 按确认的新在线定义，纯链路本地下无在线口，IPv6 降级；合格主口长 IPv6 完整折行，不截断。 |
@@ -882,8 +882,8 @@ RUFF_RC=0
 
 ┌──────────────── CPU ─────────────────┐┌───────────── Network ──────────────┐┌─────────────────────────── GPU ────────────────────────────┐
 │ CPU    Apple M5 Pro                  ││ If     en0                         ││ Device    GPU 0  Apple M5 Pro                              │
-│ Use                   22%            ││ IPv4   192.168.31.51               ││ Cores     20 GPU cores                                     │
-│ RAM                   49.4/64.0 GiB  ││ IPv6   fe80::1c00:3dd6:7faa:4aef   ││ GPU                                 N/A                    │
+│ Use                   22%            ││ IPv4   192.168.1.23               ││ Cores     20 GPU cores                                     │
+│ RAM                   49.4/64.0 GiB  ││ IPv6   fe80::1   ││ GPU                                 N/A                    │
 │ Load   5.81 / 5.59 / 5.27            ││ Public 203.0.113.123               ││ Unified                             50578 / 65536 MiB      │
 │ Freq   18 threads   N/A              ││ Up     N/A                         ││ Temp                                N/A                    │
 │ Temp   N/A                           ││ Down   N/A                         ││ Power                               N/A                    │
@@ -911,8 +911,8 @@ RUFF_RC=0
 
 ┌────────────── CPU ──────────────┐┌─────────── Network ───────────┐┌────────────────────── GPU ───────────────────────┐
 │ CPU    Apple M5 Pro             ││ If     en0                    ││ Device    GPU 0  Apple M5 Pro                    │
-│ Use              20%            ││ IPv4   192.168.31.51          ││ Cores     20 GPU cores                           │
-│ RAM              49.5/64.0 GiB  ││ IPv6   fe80::1c00:3dd6:7faa:4 ││ GPU                           N/A                │
+│ Use              20%            ││ IPv4   192.168.1.23          ││ Cores     20 GPU cores                           │
+│ RAM              49.5/64.0 GiB  ││ IPv6   fe80::1 ││ GPU                           N/A                │
 │ Load   5.81 / 5.59 / 5.27       ││        aef                    ││ Unified                       50678 / 65536 MiB  │
 │ Freq   18 threads   N/A         ││ Public 203.0.113.123          ││ Temp                          N/A                │
 │ Temp   N/A                      ││ Up     N/A                    ││ Power                         N/A                │
@@ -940,8 +940,8 @@ RUFF_RC=0
 
 ┌─────────── CPU ────────────┐┌──────── Network ─────────┐┌───────────────── GPU ──────────────────┐
 │ CPU    Apple M5 Pro        ││ If     en0               ││ Device    GPU 0  Apple M5 Pro          │
-│ Use          20%           ││ IPv4   192.168.31.51     ││ Cores     20 GPU                       │
-│ RAM          49.4/64.0 GiB ││ IPv6   fe80::1c00:3dd6:7 ││           cores                        │
+│ Use          20%           ││ IPv4   192.168.1.23     ││ Cores     20 GPU                       │
+│ RAM          49.4/64.0 GiB ││ IPv6   fe80::1 ││           cores                        │
 │ Load   5.81 / 5.59 / 5.27  ││        faa:4aef          ││ GPU                 N/A                │
 │ Freq   18 threads   N/A    ││ Public 203.0.113.123     ││ Unified             50540 / 65536 MiB  │
 │ Temp   N/A                 ││ Up     N/A               ││ Temp                N/A                │
@@ -977,7 +977,7 @@ RUFF_RC=0
 └────────────────────────────┘└──────────────────────────────────────────────────────────┘
 ┌─────────────────────────────────────── Network ────────────────────────────────────────┐
 │ If   en0                                                                               │
-│ IPv4 192.168.31.51                                                                     │
+│ IPv4 192.168.1.23                                                                     │
 │ Up   N/A                                                                               │
 │ Down N/A                                                                               │
 └────────────────────────────────────────────────────────────────────────────────────────┘

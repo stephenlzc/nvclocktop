@@ -59,7 +59,7 @@ def fixed_clock(monkeypatch):
 def _network_info(download_bps: float = 5.6 * 1024 * 1024) -> NetworkInfo:
     """The Network panel data of a normal, connected machine."""
     return NetworkInfo(
-        interfaces=(InterfaceInfo("en0", "192.168.31.51", "fe80::1c00:3dd6:7faa:4aef", True),),
+        interfaces=(InterfaceInfo("en0", "192.168.1.23", "fe80::1", True),),
         default_interface="en0",
         public_ipv4="203.0.113.7",
         upload_bps=1.2 * 1024 * 1024,
@@ -149,7 +149,7 @@ def test_the_core_rows_are_never_dropped(fixed_clock, width, height):
     rendered = _render_network(_network_info(), width, height)
 
     assert "Network" in rendered
-    assert "192.168.31.51" in rendered
+    assert "192.168.1.23" in rendered
     assert "Up" in rendered
     assert "Down" in rendered
     assert "1.2 MB/s" in rendered
@@ -185,7 +185,7 @@ def test_the_sent_and_recv_pair_is_never_split(fixed_clock, width, height):
 
 
 LONG_IPV6 = "2001:4860:abcd:1234:5678:abcd:5678:1234"
-SHORT_IPV6 = "fe80::1c00:3dd6:7faa:4aef"
+SHORT_IPV6 = "fe80::1"
 
 
 def _network_info_with(
@@ -196,7 +196,7 @@ def _network_info_with(
     """The Network panel data with a free IPv6 and extra interfaces."""
     return NetworkInfo(
         interfaces=(
-            InterfaceInfo("en0", "192.168.31.51", ipv6, True),
+            InterfaceInfo("en0", "192.168.1.23", ipv6, True),
         )
         + extra,
         default_interface="en0",

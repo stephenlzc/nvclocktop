@@ -259,7 +259,7 @@ def test_collect_network_info_derives_rates_between_ticks(monkeypatch):
     monkeypatch.setattr(
         net.psutil,
         "net_if_addrs",
-        lambda: _addresses({"en0": [(socket.AF_INET, "192.168.31.51")]}),
+        lambda: _addresses({"en0": [(socket.AF_INET, "192.168.1.23")]}),
     )
     monkeypatch.setattr(
         net.psutil,
@@ -419,7 +419,7 @@ def test_macos_default_route_is_parsed(monkeypatch):
     def fake_run(args, **kwargs):
         assert args == ["route", "-n", "get", "default"]
         return subprocess.CompletedProcess(
-            args, 0, "route to: default\ngateway: 192.168.31.1\ninterface: en0\n", ""
+            args, 0, "route to: default\ngateway: 192.168.1.1\ninterface: en0\n", ""
         )
 
     monkeypatch.setattr(net.subprocess, "run", fake_run)
@@ -459,7 +459,7 @@ def test_default_interface_falls_back_to_the_udp_route(monkeypatch):
             return None
 
         def getsockname(self):
-            return ("192.168.31.51", 54321)
+            return ("192.168.1.23", 54321)
 
         def close(self):
             return None
@@ -470,7 +470,7 @@ def test_default_interface_falls_back_to_the_udp_route(monkeypatch):
     monkeypatch.setattr(
         net.psutil,
         "net_if_addrs",
-        lambda: _addresses({"en0": [(socket.AF_INET, "192.168.31.51")]}),
+        lambda: _addresses({"en0": [(socket.AF_INET, "192.168.1.23")]}),
     )
 
     assert net._detect_default_interface() == "en0"
@@ -498,7 +498,7 @@ def test_interfaces_skip_loopback_down_and_virtual_devices(monkeypatch):
         lambda: _addresses(
             {
                 "lo0": [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")],
-                "en0": [(socket.AF_INET, "192.168.31.51"), (socket.AF_INET6, "fe80::1%en0")],
+                "en0": [(socket.AF_INET, "192.168.1.23"), (socket.AF_INET6, "fe80::1%en0")],
                 "en1": [(socket.AF_INET, "10.0.0.5")],
                 "en2": [(socket.AF_INET, "10.0.0.6")],
                 "utun0": [(socket.AF_INET6, "fe80::2%utun0")],
@@ -533,7 +533,7 @@ def test_interfaces_are_capped_at_three_and_report_the_rest(monkeypatch):
         "net_if_addrs",
         lambda: _addresses(
             {
-                "en0": [(socket.AF_INET, "192.168.31.51")],
+                "en0": [(socket.AF_INET, "192.168.1.23")],
                 "en1": [(socket.AF_INET, "10.0.0.5")],
                 "en2": [(socket.AF_INET, "10.0.0.6")],
                 "en3": [(socket.AF_INET, "10.0.0.7")],
@@ -564,8 +564,8 @@ def test_ipv6_only_interfaces_are_listed_as_extra_interfaces(monkeypatch):
         "net_if_addrs",
         lambda: _addresses(
             {
-                "en0": [(socket.AF_INET, "192.168.31.51")],
-                "en5": [(socket.AF_INET6, "2408:8207:2c1e:9f2b::5%en5")],
+                "en0": [(socket.AF_INET, "192.168.1.23")],
+                "en5": [(socket.AF_INET6, "2001:4860:dead:9f2b::5%en5")],
             }
         ),
     )
@@ -581,7 +581,7 @@ def test_ipv6_only_interfaces_are_listed_as_extra_interfaces(monkeypatch):
     interfaces, extra = net._collect_interfaces()
 
     assert [interface.name for interface in interfaces] == ["en0", "en5"]
-    assert interfaces[1].ipv6 == "2408:8207:2c1e:9f2b::5"
+    assert interfaces[1].ipv6 == "2001:4860:dead:9f2b::5"
     assert extra == 0
 
 
@@ -592,9 +592,9 @@ def test_ipv6_prefers_the_global_address_over_link_local(monkeypatch):
         lambda: _addresses(
             {
                 "en0": [
-                    (socket.AF_INET, "192.168.31.51"),
-                    (socket.AF_INET6, "fe80::1c00:3dd6:7faa:4aef%en0"),
-                    (socket.AF_INET6, "2408:8207:2c1e:9f2b:1:2:3:4"),
+                    (socket.AF_INET, "192.168.1.23"),
+                    (socket.AF_INET6, "fe80::1%en0"),
+                    (socket.AF_INET6, "2001:4860:dead:9f2b:1:2:3:4"),
                 ]
             }
         ),
@@ -604,7 +604,7 @@ def test_ipv6_prefers_the_global_address_over_link_local(monkeypatch):
 
     interfaces, _extra = net._collect_interfaces()
 
-    assert interfaces[0].ipv6 == "2408:8207:2c1e:9f2b:1:2:3:4"
+    assert interfaces[0].ipv6 == "2001:4860:dead:9f2b:1:2:3:4"
 
 
 def test_link_local_ipv6_drops_the_scope_suffix(monkeypatch):
@@ -614,8 +614,8 @@ def test_link_local_ipv6_drops_the_scope_suffix(monkeypatch):
         lambda: _addresses(
             {
                 "en0": [
-                    (socket.AF_INET, "192.168.31.51"),
-                    (socket.AF_INET6, "fe80::1c00:3dd6:7faa:4aef%en0"),
+                    (socket.AF_INET, "192.168.1.23"),
+                    (socket.AF_INET6, "fe80::1%en0"),
                 ]
             }
         ),
@@ -625,15 +625,15 @@ def test_link_local_ipv6_drops_the_scope_suffix(monkeypatch):
 
     interfaces, _extra = net._collect_interfaces()
 
-    assert interfaces[0].ipv6 == "fe80::1c00:3dd6:7faa:4aef"
+    assert interfaces[0].ipv6 == "fe80::1"
 
 
 def test_public_ipv6_is_only_reported_for_a_global_address():
-    link_local = InterfaceInfo("en0", "192.168.31.51", "fe80::1c00:3dd6:7faa:4aef", True)
-    global_address = InterfaceInfo("en0", "192.168.31.51", "2408:8207:2c1e:9f2b:1:2:3:4", True)
+    link_local = InterfaceInfo("en0", "192.168.1.23", "fe80::1", True)
+    global_address = InterfaceInfo("en0", "192.168.1.23", "2001:4860:dead:9f2b:1:2:3:4", True)
 
     assert net._public_ipv6(link_local) is None
-    assert net._public_ipv6(global_address) == "2408:8207:2c1e:9f2b:1:2:3:4"
+    assert net._public_ipv6(global_address) == "2001:4860:dead:9f2b:1:2:3:4"
     assert net._public_ipv6(None) is None
 
 
@@ -788,7 +788,7 @@ def _panel_text(rendered: str, title: str) -> str:
 
 def _sample_network_info() -> NetworkInfo:
     return NetworkInfo(
-        interfaces=(InterfaceInfo("en0", "192.168.31.51", "fe80::1c00:3dd6:7faa:4aef", True),),
+        interfaces=(InterfaceInfo("en0", "192.168.1.23", "fe80::1", True),),
         default_interface="en0",
         public_ipv4="203.0.113.7",
         upload_bps=1.2 * 1024 * 1024,
@@ -803,7 +803,7 @@ def test_regular_layout_shows_the_network_panel_next_to_cpu_and_gpu():
 
     assert "Network" in rendered
     assert "If" in rendered
-    assert "192.168.31.51" in rendered
+    assert "192.168.1.23" in rendered
     assert "Public" in rendered
     assert "203.0.113.7" in rendered
     assert "Up" in rendered
@@ -828,7 +828,7 @@ def test_compact_layout_folds_the_secondary_rows():
     lines = rendered.splitlines()
 
     assert "Network" in rendered
-    assert "192.168.31.51" in rendered
+    assert "192.168.1.23" in rendered
     assert "Up" in rendered
     assert "Down" in rendered
     assert "Public" not in rendered
@@ -856,7 +856,7 @@ def test_layout_without_network_info_has_no_network_panel():
 def test_extra_interfaces_are_summarised_with_a_more_row():
     info = NetworkInfo(
         interfaces=(
-            InterfaceInfo("en0", "192.168.31.51", None, True),
+            InterfaceInfo("en0", "192.168.1.23", None, True),
             InterfaceInfo("en1", "10.0.0.5"),
             InterfaceInfo("en2", "10.0.0.6"),
         ),
@@ -1140,7 +1140,7 @@ def test_long_gpu_name_is_not_cut_off_without_the_network_panel():
 
 def _long_ipv6_network_info() -> NetworkInfo:
     return NetworkInfo(
-        interfaces=(InterfaceInfo("en0", "192.168.31.51", LONG_IPV6, True),),
+        interfaces=(InterfaceInfo("en0", "192.168.1.23", LONG_IPV6, True),),
         default_interface="en0",
         public_ipv4="203.0.113.7",
         upload_bps=1.2 * 1024 * 1024,
@@ -1216,7 +1216,7 @@ def _worst_case_network_info() -> NetworkInfo:
     long secondary interfaces."""
     return NetworkInfo(
         interfaces=(
-            InterfaceInfo("en0", "192.168.31.51", LONG_IPV6, True),
+            InterfaceInfo("en0", "192.168.1.23", LONG_IPV6, True),
             InterfaceInfo("en1", None, LONG_IPV6, False),
             InterfaceInfo("en2", None, LONG_IPV6, False),
         ),
@@ -1359,7 +1359,7 @@ def test_a_slow_route_command_does_not_block_the_collection(monkeypatch):
     monkeypatch.setattr(
         net.psutil,
         "net_if_addrs",
-        lambda: _addresses({"en0": [(socket.AF_INET, "192.168.31.51")]}),
+        lambda: _addresses({"en0": [(socket.AF_INET, "192.168.1.23")]}),
     )
     monkeypatch.setattr(
         net.psutil,
@@ -1543,9 +1543,9 @@ def test_the_default_interface_switches_when_the_route_moves(monkeypatch):
 
 
 def test_a_link_local_only_interface_is_not_online():
-    assert net._interface_is_online_by_address(None, "fe80::a08f:afff:fe8c:36a4") is False
-    assert net._interface_is_online_by_address("192.168.31.51", "fe80::1") is True
-    assert net._interface_is_online_by_address(None, "2408:8207:2c1e:9f2b:1:2:3:4") is True
+    assert net._interface_is_online_by_address(None, "fe80::2") is False
+    assert net._interface_is_online_by_address("192.168.1.23", "fe80::1") is True
+    assert net._interface_is_online_by_address(None, "2001:4860:dead:9f2b:1:2:3:4") is True
     assert net._interface_is_online_by_address(None, None) is False
 
 
@@ -1556,8 +1556,8 @@ def test_the_interfaces_without_a_carrier_are_not_displayed(monkeypatch):
         "net_if_addrs",
         lambda: _addresses(
             {
-                "en4": [(socket.AF_INET6, "fe80::a08f:afff:fe8c:36a4%en4")],
-                "en5": [(socket.AF_INET6, "fe80::a08f:afff:fe8c:36a5%en5")],
+                "en4": [(socket.AF_INET6, "fe80::2%en4")],
+                "en5": [(socket.AF_INET6, "fe80::3%en5")],
             }
         ),
     )
@@ -1583,8 +1583,8 @@ def test_an_interface_with_a_usable_address_is_displayed(monkeypatch):
         "net_if_addrs",
         lambda: _addresses(
             {
-                "en0": [(socket.AF_INET, "192.168.31.51")],
-                "en5": [(socket.AF_INET6, "2408:8207:2c1e:9f2b::5%en5")],
+                "en0": [(socket.AF_INET, "192.168.1.23")],
+                "en5": [(socket.AF_INET6, "2001:4860:dead:9f2b::5%en5")],
             }
         ),
     )
@@ -1613,7 +1613,7 @@ def _stub_machine(monkeypatch):
     monkeypatch.setattr(
         net.psutil,
         "net_if_addrs",
-        lambda: _addresses({"en0": [(socket.AF_INET, "192.168.31.51")]}),
+        lambda: _addresses({"en0": [(socket.AF_INET, "192.168.1.23")]}),
     )
     monkeypatch.setattr(
         net.psutil,
@@ -1740,7 +1740,7 @@ def test_a_down_interface_with_an_ipv4_is_not_shown(monkeypatch):
     monkeypatch.setattr(
         net.psutil,
         "net_if_addrs",
-        lambda: _addresses({"en4": [(socket.AF_INET, "192.168.31.51")]}),
+        lambda: _addresses({"en4": [(socket.AF_INET, "192.168.1.23")]}),
     )
     monkeypatch.setattr(
         net.psutil,
@@ -1760,7 +1760,7 @@ def test_a_down_interface_brings_no_public_address_and_no_rate(monkeypatch):
     monkeypatch.setattr(
         net.psutil,
         "net_if_addrs",
-        lambda: _addresses({"en4": [(socket.AF_INET, "192.168.31.51")]}),
+        lambda: _addresses({"en4": [(socket.AF_INET, "192.168.1.23")]}),
     )
     monkeypatch.setattr(
         net.psutil,
@@ -1794,9 +1794,9 @@ def test_a_link_local_only_interface_is_not_shown_and_does_not_count(monkeypatch
         "net_if_addrs",
         lambda: _addresses(
             {
-                "en0": [(socket.AF_INET, "192.168.31.51")],
-                "en4": [(socket.AF_INET6, "fe80::a08f:afff:fe8c:36a4%en4")],
-                "en5": [(socket.AF_INET6, "fe80::a08f:afff:fe8c:36a5%en5")],
+                "en0": [(socket.AF_INET, "192.168.1.23")],
+                "en4": [(socket.AF_INET6, "fe80::2%en4")],
+                "en5": [(socket.AF_INET6, "fe80::3%en5")],
             }
         ),
     )
@@ -1844,7 +1844,7 @@ def test_the_public_address_is_looked_up_again_after_a_reconnect(monkeypatch):
     monkeypatch.setattr(
         net.psutil,
         "net_if_addrs",
-        lambda: _addresses({"en0": [(socket.AF_INET, "192.168.31.51")]}),
+        lambda: _addresses({"en0": [(socket.AF_INET, "192.168.1.23")]}),
     )
     monkeypatch.setattr(
         net.psutil,

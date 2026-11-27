@@ -67,7 +67,7 @@ def _log_info(count: int = 10, long_line: bool = False) -> LogInfo:
 
 def _network_info() -> NetworkInfo:
     return NetworkInfo(
-        interfaces=(InterfaceInfo("en0", "192.168.31.51", "fe80::1c00:3dd6:7faa:4aef", True),),
+        interfaces=(InterfaceInfo("en0", "192.168.1.23", "fe80::1", True),),
         default_interface="en0",
         public_ipv4="203.0.113.7",
         upload_bps=1.2 * 1024 * 1024,
@@ -235,7 +235,7 @@ def test_a_short_terminal_keeps_the_core_rows(fixed_clock):
     lines = rendered.splitlines()
 
     assert len(lines) == 24
-    assert "192.168.31.51" in rendered
+    assert "192.168.1.23" in rendered
     assert "1.2 MB/s" in rendered
     assert "5.6 MB/s" in rendered
     # The Disk and the Log panel do not fit, they are left out (section 3.3).
