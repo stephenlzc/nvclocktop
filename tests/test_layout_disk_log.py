@@ -10,14 +10,17 @@ import subprocess
 import types
 
 import pytest
+from rich.align import Align
 from rich.console import Console
 
 from gpu_clock import layout
 from gpu_clock.cpu import CpuInfo
 from gpu_clock.disk import DiskInfo
+from gpu_clock.figlet import render_time_cells
 from gpu_clock.gpu import GpuInfo, GpuSummary
 from gpu_clock.net import InterfaceInfo, NetworkInfo
 from gpu_clock.syslog import LEVEL_ERROR, LEVEL_INFO, LogInfo, LogLine
+from gpu_clock.theme import clock_text
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -248,6 +251,201 @@ def test_a_tall_terminal_shows_the_new_panels(fixed_clock):
     assert "Log" in rendered
     assert "Total" in rendered
     assert "the message" in rendered
+
+
+# --- the height budget (D1) --------------------------------------------------
+
+
+#: The sizes of the test report of the first round.
+BUDGET_SIZES = [
+    (140, 40),
+    (120, 40),
+    (100, 40),
+    (100, 31),
+    (100, 30),
+    (100, 29),
+    (100, 28),
+    (90, 40),
+    (90, 24),
+]
+
+
+@pytest.mark.parametrize(("width", "height"), BUDGET_SIZES)
+def test_the_output_never_grows_over_the_terminal(fixed_clock, width, height):
+    """D1: the number of lines never exceeds the height of the terminal.
+
+    The budget of the header has to count the coloured clock as it is
+    rendered, the clock text is one line taller than the art (D1).
+    """
+    rendered = _render(width, height, disk_info=_disk_info(), log_info=_log_info())
+    lines = rendered.splitlines()
+
+    assert len(lines) <= height, f"{width}x{height} wrote {len(lines)} lines"
+
+
+def test_the_header_budget_counts_the_coloured_clock(fixed_clock):
+    """D1: the budget of the header is the height of the rendered clock.
+
+    The clock text is one line taller than the art, the budget has to count
+    the rendered text.
+    """
+    art, widths = render_time_cells("07:20:09 PM", font="terrace")
+    clock = clock_text(art, "rainbow", widths)
+
+    console = Console(width=140, height=40, file=io.StringIO())
+    console.print(Align.center(clock, width=140))
+    rendered_lines = len(console.file.getvalue().splitlines())
+
+    # The clock, the date, the help line and the blank line below them.
+    assert layout._header_height(clock) == rendered_lines + 3
+
+
+@pytest.mark.parametrize(("width", "height"), BUDGET_SIZES)
+def test_the_disk_panel_shows_every_field_or_is_gone(fixed_clock, width, height):
+    """D1/AC-29: the Disk panel has all its fields or it is not there.
+
+    A panel with a missing field is not allowed, the fields are never cut
+    off either.
+    """
+    rendered = _render(width, height, disk_info=_disk_info(), log_info=_log_info())
+    panel = "\n".join(_panel_lines(rendered, "Disk"))
+
+    if not panel:
+        # The panel is not there at all, no half panel is left over.
+        assert "Disk" not in rendered
+        return
+
+    for label in ("Total", "Used", "Avail", "Use%", "Read", "Write"):
+        assert label in panel, f"{label} is missing at {width}x{height}"
+    # No value is cut off with an ellipsis (AC-29).
+    assert "…" not in panel
+
+
+def test_a_short_terminal_keeps_the_disk_fields(fixed_clock):
+    """D1: a short terminal gets the fields next to each other.
+
+    The fields are not left out, they share the rows of the panel.
+    """
+    rendered = _render(100, 30, disk_info=_disk_info(), log_info=_log_info())
+    panel = "\n".join(_panel_lines(rendered, "Disk"))
+
+    assert panel, "the Disk panel is missing at 100x30"
+    for label in ("Total", "Used", "Avail", "Use%", "Read", "Write"):
+        assert label in panel, f"{label} is missing"
+    assert "…" not in panel
+    assert "1024.0 GB" in panel
+    assert "50.0%" in panel
+
+
+# --- the style of a missing value (D5) ----------------------------------------
+
+
+def _missing_disk_info() -> DiskInfo:
+    """A Disk panel without any value."""
+    return DiskInfo(
+        available=False,
+        error="the disk could not be read",
+        total=None,
+        used=None,
+        free=None,
+        use_percent=None,
+        read_bps=None,
+        write_bps=None,
+    )
+
+
+def _cold_disk_info() -> DiskInfo:
+    """A Disk panel of the first tick, the rates have no baseline yet."""
+    return DiskInfo(
+        available=True,
+        error=None,
+        total=1024**4,
+        used=512 * 1024**3,
+        free=512 * 1024**3,
+        use_percent=50.0,
+        read_bps=None,
+        write_bps=None,
+    )
+
+
+def _styles_of(renderable, width: int = 140, height: int = 40) -> list[tuple[str, str]]:
+    """The text and the style of every piece of a rendered snapshot."""
+    console = Console(width=width, height=height, file=io.StringIO())
+    styles: list[tuple[str, str]] = []
+    for segment in console.render(renderable):
+        text = segment.text.strip()
+        if text:
+            styles.append((text, segment.style))
+    return styles
+
+
+def _snapshot(disk_info: DiskInfo, width: int = 140, height: int = 40):
+    """The snapshot of the layout, the same data as the render helper."""
+    args = Namespace(clock="12h", show_seconds=True, font="terrace", theme="rainbow")
+    cpu_info = CpuInfo(
+        "Apple M4 Pro", 42.0, [10.0] * 12, 12.3, 24.0, (1.2, 1.5, 1.6), 14, 4.4, 45.0
+    )
+    gpu_info = GpuInfo(
+        True,
+        None,
+        [
+            GpuSummary(
+                "Apple M4 Pro",
+                33.0,
+                4096.0,
+                12288.0,
+                45.0,
+                5.2,
+                21.0,
+                30.0,
+                "1.0",
+                "Apple",
+                14,
+                "Unified",
+            )
+        ],
+        [],
+    )
+    return layout.build_snapshot(
+        args,
+        cpu_info,
+        gpu_info,
+        False,
+        width,
+        height,
+        _network_info(),
+        disk_info,
+        _log_info(),
+    )
+
+
+def test_the_missing_disk_values_are_dim(fixed_clock):
+    """D5: a missing value is dim, it has no metric colour."""
+    styles = _styles_of(_snapshot(_missing_disk_info()))
+    missing = [style for text, style in styles if "N/A" in text]
+
+    assert missing, "the Disk panel has no N/A"
+    assert all(getattr(style, "dim", False) for style in missing), missing
+    # The metric colours are gone (D5).
+    assert all(getattr(style, "color", None) is None for style in missing), missing
+
+
+def test_the_cold_start_rates_are_dim(fixed_clock):
+    """D5: the rates of the first tick are dim as well."""
+    styles = _styles_of(_snapshot(_cold_disk_info()))
+    missing = [style for text, style in styles if "N/A" in text]
+
+    assert len(missing) == 2, "the two rates of the first tick are missing"
+    assert all(getattr(style, "dim", False) for style in missing), missing
+    assert all(getattr(style, "color", None) is None for style in missing), missing
+
+
+def test_the_disk_rows_of_a_missing_value_are_dim():
+    """D5: the rows of the panel carry the dim style."""
+    rows = layout._disk_rows(_missing_disk_info())
+
+    assert [value for _label, value, _style in rows] == ["N/A"] * 6
+    assert all(style == "dim" for _label, _value, style in rows)
 
 
 # --- the comparison with v1.0 ------------------------------------------------

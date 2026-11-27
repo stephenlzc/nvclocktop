@@ -11,6 +11,7 @@ with the system log as the fallback on Linux (FR-4.2).
 
 from __future__ import annotations
 
+import atexit
 from dataclasses import dataclass
 import platform
 import re
@@ -31,6 +32,18 @@ LOG_LINE_COUNT = 10
 #: The longest line that is kept (FR-4.4).
 MAX_LOG_LINE_LENGTH = 120
 
+#: The longest message that is kept in the cache (NFR-9, D4). The limit is
+#: applied while parsing, the cache never holds more than this.
+MAX_LOG_MESSAGE_LENGTH = 512
+
+#: The bytes of the command output that are read (NFR-9, D4). Only the tail
+#: of the output is kept, the command may write megabytes.
+MAX_OUTPUT_BYTES = 2 * 1024 * 1024
+
+#: The windows of the macOS log, a short one first (D5, the output of a
+#: minute is megabytes), the longer one when the short one is too quiet.
+MACOS_LOG_WINDOWS = ("10s", "1m")
+
 #: The file that is read when there is no journal (FR-4.2).
 SYSLOG_PATH = "/var/log/syslog"
 
@@ -48,6 +61,13 @@ LEVEL_STYLES = {
     LEVEL_DEBUG: "dim",
     LEVEL_NONE: "white",
 }
+
+#: A record of the log starts with a timestamp, a line without one continues
+#: the record above it (D3).
+_RECORD_START_RE = re.compile(
+    r"^(?:\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}"
+    r"|[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})"
+)
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _TIME_RE = re.compile(r"^\d{2}:\d{2}:\d{2}")
@@ -159,13 +179,40 @@ def parse_log_line(raw: str) -> LogLine:
     if not level:
         level = detect_level(message)
 
-    return LogLine(text=f"{time_text} {message}".strip(), level=level)
+    # The line is cut off here, the cache never holds a long message (D4).
+    text = truncate_log_line(f"{time_text} {message}".strip(), MAX_LOG_MESSAGE_LENGTH)
+
+    return LogLine(text=text, level=level)
+
+
+def _is_record_start(text: str) -> bool:
+    """Whether a line starts a new record (D3)."""
+    return bool(_RECORD_START_RE.match(text))
+
+
+def _is_header(text: str) -> bool:
+    """The table header of the compact style and the markers of journalctl."""
+    return text.startswith("Timestamp") or text.startswith("--")
 
 
 def parse_log_output(output: str, limit: int = LOG_LINE_COUNT) -> tuple[LogLine, ...]:
-    """The last lines of a command output, the newest ones first in the list."""
-    raw_lines = [line for line in output.splitlines() if line.strip()]
-    return tuple(parse_log_line(line) for line in raw_lines[-limit:])
+    """The newest records of a command output (FR-4.7, D3).
+
+    A record starts with a timestamp, a line without one continues the record
+    above it. The table header of the compact style is not a record and is
+    dropped.
+    """
+    records: list[str] = []
+    for raw in output.splitlines():
+        text = raw.strip()
+        if not text or _is_header(text):
+            continue
+        if _is_record_start(text):
+            records.append(text)
+        elif records:
+            # A continuation line belongs to the record above it.
+            records[-1] = f"{records[-1]} {text}"
+    return tuple(parse_log_line(record) for record in records[-limit:])
 
 
 class _LogCache:
@@ -262,12 +309,10 @@ def fetch_log_lines() -> tuple[tuple[LogLine, ...], str | None]:
     """Read the log lines of the platform, the error is empty on success."""
     system = platform.system()
     if system == "Darwin":
-        output = _run_log_command(
-            ["log", "show", "--last", "1m", "--style", "compact"],
-        )
-        if output is None:
+        lines = _fetch_macos_lines()
+        if not lines:
             return (), "the log command failed"
-        return parse_log_output(output), None
+        return lines, None
 
     if system == "Linux":
         output = _run_log_command(
@@ -283,21 +328,164 @@ def fetch_log_lines() -> tuple[tuple[LogLine, ...], str | None]:
     return (), f"the platform {system} has no log source"
 
 
+def _fetch_macos_lines() -> tuple[LogLine, ...]:
+    """The macOS log, a short window first (D5).
+
+    The window of a minute writes megabytes, the window of ten seconds is
+    enough for a busy machine. A quiet machine gets the longer window.
+    """
+    lines: tuple[LogLine, ...] = ()
+    for window in MACOS_LOG_WINDOWS:
+        if _SHUTDOWN.is_set():
+            # The program exits, no new command is started (D2).
+            break
+        output = _run_log_command(["log", "show", "--last", window, "--style", "compact"])
+        if output is None:
+            continue
+        lines = parse_log_output(output)
+        if len(lines) >= LOG_LINE_COUNT:
+            break
+    return lines
+
+
 def _run_log_command(args: list[str]) -> str | None:
-    """Run the log command with a timeout, ``None`` when it fails."""
+    """Run the log command, only the tail of the output is kept (D4).
+
+    The helper is started with ``Popen``, so that this module owns the handle:
+    only this process is terminated when the program exits, a process that
+    somebody else started with the same name stays alive (D2).
+    """
+    if _SHUTDOWN.is_set():
+        # The program is on its way out, no new helper is started (D2).
+        return None
     try:
-        result = subprocess.run(
+        process = subprocess.Popen(
             args,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=LOG_TIMEOUT_SECONDS,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            shell=False,
         )
+    except OSError:
+        return None
+
+    _register_process(process)
+    timer = threading.Timer(LOG_TIMEOUT_SECONDS, _terminate_process, args=(process,))
+    timer.daemon = True
+    timer.start()
+    try:
+        output = _read_tail(process.stdout, MAX_OUTPUT_BYTES)
+        process.wait(timeout=LOG_TIMEOUT_SECONDS + 0.5)
     except (OSError, subprocess.SubprocessError, TimeoutError):
+        _terminate_process(process)
         return None
-    if result.returncode != 0:
+    finally:
+        timer.cancel()
+        _unregister_process(process)
+
+    if process.returncode != 0:
         return None
-    return result.stdout
+    return output
+
+
+def _read_tail(stream, limit: int) -> str:
+    """Read a stream and keep the last bytes of it (D4).
+
+    The command may write megabytes, only the tail is kept in the memory.
+    """
+    if stream is None:
+        return ""
+    if limit <= 0:
+        return ""
+    chunks: list[bytes] = []
+    size = 0
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+            while size > limit and len(chunks) > 1:
+                size -= len(chunks.pop(0))
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
+    data = b"".join(chunks)
+    if len(data) > limit:
+        # The last block alone may be bigger than the limit.
+        data = data[-limit:]
+    return data.decode("utf-8", "replace")
+
+
+#: The helper processes that this module started. Only these handles are
+#: terminated when the program exits (D2).
+_HELPER_PROCESSES: set[subprocess.Popen] = set()
+_HELPER_LOCK = threading.Lock()
+
+#: Set when the program exits. No helper is started after that, a worker that
+#: is still running must not open a new command (D2).
+_SHUTDOWN = threading.Event()
+
+
+def _register_process(process: subprocess.Popen) -> None:
+    if _SHUTDOWN.is_set():
+        # The program is on its way out, the helper is stopped right away.
+        _terminate_process(process)
+        return
+    with _HELPER_LOCK:
+        _HELPER_PROCESSES.add(process)
+
+
+def _unregister_process(process: subprocess.Popen) -> None:
+    with _HELPER_LOCK:
+        _HELPER_PROCESSES.discard(process)
+
+
+def terminate_helper_processes() -> None:
+    """Stop the helper processes that this module started (D2).
+
+    Only the handles that this module owns are stopped. A process that
+    somebody else started with the same name is never touched.
+    """
+    with _HELPER_LOCK:
+        processes = list(_HELPER_PROCESSES)
+        _HELPER_PROCESSES.clear()
+    for process in processes:
+        _terminate_process(process)
+
+
+def shutdown() -> None:
+    """Stop the helpers when the program exits (D2).
+
+    The flag keeps a worker that is still running from opening a new command
+    after the cleanup.
+    """
+    _SHUTDOWN.set()
+    terminate_helper_processes()
+
+
+def _terminate_process(process: subprocess.Popen) -> None:
+    """Stop one helper process, a short wait first, then kill."""
+    if process.poll() is not None:
+        return
+    try:
+        process.terminate()
+    except (OSError, ValueError):
+        return
+    try:
+        process.wait(timeout=0.2)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except (OSError, ValueError):
+            pass
+
+
+atexit.register(shutdown)
 
 
 def read_syslog_tail(path: str = SYSLOG_PATH) -> tuple[LogLine, ...] | None:

@@ -53,6 +53,19 @@ DISK_ROW_PRIORITY = ("Use%", "Read", "Write", "Total", "Used", "Avail")
 #: The smallest height of the Disk/Log row, two rows of content plus borders.
 DISK_LOG_MIN_HEIGHT = 4
 
+#: The smallest height of the Disk panel with one field per row, six rows of
+#: content plus the borders.
+DISK_PANEL_MIN_HEIGHT = 8
+
+#: The smallest height of the Disk panel with two fields per row, three rows of
+#: content plus the borders. A field is never left out (AC-29): a terminal that
+#: is too short gets the fields next to each other, a terminal that is too
+#: narrow for that does not get the panel at all (D1).
+DISK_COMPACT_MIN_HEIGHT = 5
+
+#: The gap between the two columns of the compact Disk panel.
+DISK_COLUMN_GAP = 2
+
 #: The share of the width that the Disk panel gets, the Log panel takes the
 #: rest (the messages are longer than the values).
 DISK_WIDTH_SHARE = 3
@@ -105,8 +118,9 @@ def build_snapshot(
 
     time_art, cell_widths = render_time_cells(time_value, font=_time_font(args.font, compact))
     header_width = terminal_width or 120
+    clock_render = clock_text(time_art, args.theme, cell_widths)
     header = Group(
-        Align.center(clock_text(time_art, args.theme, cell_widths), width=header_width),
+        Align.center(clock_render, width=header_width),
         Align.center(Text(date_line, style="bold"), width=header_width),
         Align.center(Text("Q Quit | H Help", style="dim"), width=header_width),
     )
@@ -115,7 +129,9 @@ def build_snapshot(
         return Group(header, Text(""), _help_panel(compact))
 
     # The header, the date, the help line and the blank line below them.
-    header_height = len(time_art.split("\n")) + 3
+    # The coloured clock is one line taller than the art itself (the theme
+    # writes a newline behind every row), the budget has to count it (D1).
+    header_height = _header_height(clock_render)
 
     if network_info is None:
         bottom = _bottom_panels(cpu_info, gpu_info, compact, terminal_width)
@@ -719,6 +735,16 @@ def _network_row(network_info: NetworkInfo, label: str) -> tuple[str, str, str]:
     return label, value, style
 
 
+def _header_height(clock_render: Text) -> int:
+    """The height of the header: the clock, the date, the help line, the blank.
+
+    The coloured clock is one line taller than the art itself (the theme
+    writes a newline behind every row), the budget has to count the clock as
+    it is rendered and not the art (D1).
+    """
+    return len(clock_render.plain.split("\n")) + 3
+
+
 def _free_height(terminal_height: int | None, used: int) -> int:
     """The lines that are left for the Disk and the Log row."""
     if terminal_height is None:
@@ -748,12 +774,29 @@ def _disk_log_row(
     height = min(_panel_height(compact), available)
     panels: list[Panel] = []
     widths: list[int | None] = []
+
+    entry = None
     if disk_info is not None:
-        panels.append(_disk_panel(disk_info, height, _panel_width(terminal_width, True), compact))
-        widths.append(_panel_width(terminal_width, True))
+        entry = _disk_panel_entry(disk_info, height, terminal_width)
+    if entry is not None:
+        disk_panel, disk_width = entry
+        panels.append(disk_panel)
+        widths.append(disk_width)
+
     if log_info is not None:
-        panels.append(_log_panel(log_info, height, _panel_width(terminal_width, False), compact))
-        widths.append(_panel_width(terminal_width, False))
+        if terminal_width is None:
+            log_width = None
+        elif widths:
+            # The Log panel takes the rest of the width.
+            log_width = terminal_width - (widths[0] or 0)
+        else:
+            # Without the Disk panel the Log panel has the whole width.
+            log_width = terminal_width
+        panels.append(_log_panel(log_info, height, log_width, compact))
+        widths.append(log_width)
+
+    if not panels:
+        return None
 
     row = Table.grid(expand=True)
     if terminal_width is None:
@@ -771,23 +814,74 @@ def _disk_log_row(
     return row
 
 
-def _panel_width(terminal_width: int | None, disk: bool) -> int | None:
-    """The width of a panel of the Disk/Log row."""
+def _disk_panel_entry(
+    disk_info: DiskInfo,
+    height: int,
+    terminal_width: int | None,
+) -> tuple[Panel, int | None] | None:
+    """The Disk panel and its width, ``None`` when the panel does not fit.
+
+    A field of the panel is never left out (AC-29). A panel that is too short
+    shows the fields in two columns, a panel that is too narrow for that is
+    not shown at all (D1).
+    """
+    rows = _disk_rows(disk_info)
+    if height >= DISK_PANEL_MIN_HEIGHT:
+        width = _disk_panel_width(terminal_width)
+        return _disk_panel(disk_info, rows, height, width, columns=1), width
+    if height >= DISK_COMPACT_MIN_HEIGHT:
+        # Two columns of fields, the panel takes half of the width.
+        width = _disk_panel_width(terminal_width, half=True)
+        if _disk_columns_fit(rows, width):
+            return _disk_panel(disk_info, rows, height, width, columns=2), width
+    return None
+
+
+def _disk_columns_fit(rows: list[tuple[str, str, str]], width: int | None) -> bool:
+    """Whether two fields per row fit into the panel without a cut value."""
+    if width is None:
+        return True
+    label_width = max(len(label) for label, _value, _style in rows)
+    value_width = max(len(value) for _label, value, _style in rows)
+    needed = 2 * (label_width + 1) + 2 * value_width + DISK_COLUMN_GAP
+    return _panel_content_width(width) >= needed
+
+
+def _panel_content_width(width: int | None) -> int:
+    """The width of the text inside a panel of that width."""
+    if width is None:
+        return 0
+    # The two borders of the panel and its padding.
+    return max(0, width - 4)
+
+
+def _disk_panel_width(terminal_width: int | None, half: bool = False) -> int | None:
+    """The width of the Disk panel of the Disk/Log row."""
     if terminal_width is None:
         return None
-    if disk:
-        return terminal_width // DISK_WIDTH_SHARE
-    return terminal_width - terminal_width // DISK_WIDTH_SHARE
+    if half:
+        # The compact Disk panel takes half of the width, it needs the room
+        # for two fields next to each other (D1).
+        return terminal_width // 2
+    return terminal_width // DISK_WIDTH_SHARE
 
 
 def _disk_panel(
     disk_info: DiskInfo | None,
+    rows: list[tuple[str, str, str]],
     height: int,
     width: int | None = None,
     compact: bool = False,
+    columns: int = 1,
 ) -> Panel:
-    """The capacity of the home volume and the disk throughput (FR-3, FR-6)."""
-    rows = _disk_rows(disk_info)
+    """The capacity of the home volume and the disk throughput (FR-3, FR-6).
+
+    With one field per row the panel needs six rows, with two fields per row
+    it needs three. A field is never left out (AC-29).
+    """
+    if columns == 2:
+        return _disk_panel_compact(rows, height)
+
     available = max(1, height - 2)
     selected = _select_disk_rows(rows, available)
 
@@ -815,20 +909,57 @@ def _disk_panel(
     return Panel(table, title="Disk", box=box.SQUARE, height=height)
 
 
+def _disk_panel_compact(rows: list[tuple[str, str, str]], height: int) -> Panel:
+    """The Disk panel with two fields per row (D1).
+
+    The panel is used when the terminal is too short for one field per row.
+    All the fields stay, they are next to each other instead.
+    """
+    label_width = max(len(label) for label, _value, _style in rows)
+    value_width = max(len(value) for _label, value, _style in rows)
+
+    table = Table.grid(expand=False, padding=0)
+    table.add_column(width=label_width + 1, no_wrap=True)
+    table.add_column(width=value_width, no_wrap=True)
+    table.add_column(width=DISK_COLUMN_GAP, no_wrap=True)
+    table.add_column(width=label_width + 1, no_wrap=True)
+    table.add_column(width=value_width, no_wrap=True)
+
+    for index in range(0, len(rows), 2):
+        pair = rows[index : index + 2]
+        cells: list[Text] = []
+        for position, (label, value, style) in enumerate(pair):
+            if position:
+                # The gap between the two columns.
+                cells.append(Text(" " * DISK_COLUMN_GAP))
+            cells.append(Text(f"{label} ", style="bold dim"))
+            cells.append(Text(value, style=style))
+        while len(cells) < 5:
+            cells.append(Text(""))
+        table.add_row(*cells)
+    return Panel(table, title="Disk", box=box.SQUARE, height=height)
+
+
 def _disk_rows(disk_info: DiskInfo | None) -> list[tuple[str, str, str]]:
-    """The rows of the Disk panel, the values are plain text (FR-3.5)."""
+    """The rows of the Disk panel, the values are plain text (FR-3.5).
+
+    A value that is missing is dim, the same as in the other panels (D5).
+    """
     if disk_info is None:
         return []
     use_percent = (
         f"{disk_info.use_percent:.1f}%" if disk_info.use_percent is not None else "N/A"
     )
-    return [
+    rows = [
         ("Total", format_bytes(disk_info.total), "cyan"),
         ("Used", format_bytes(disk_info.used), "cyan"),
         ("Avail", format_bytes(disk_info.free), "cyan"),
         ("Use%", use_percent, "yellow"),
         ("Read", format_rate(disk_info.read_bps), "green"),
         ("Write", format_rate(disk_info.write_bps), "magenta"),
+    ]
+    return [
+        (label, value, "dim" if value == "N/A" else style) for label, value, style in rows
     ]
 
 
