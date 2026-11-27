@@ -5,7 +5,7 @@ from datetime import datetime
 
 from rich import box
 from rich.align import Align
-from rich.console import Group
+from rich.console import Console, Group
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -21,6 +21,11 @@ from gpu_clock.theme import clock_text
 
 PANEL_HEIGHT = 14
 COMPACT_PANEL_HEIGHT = 9
+
+#: A console that only measures how many lines the clock takes. The width of
+#: the measurement is given to the call, the console itself is not used for
+#: the output (D1).
+_MEASURE_CONSOLE = Console(width=120)
 
 #: Vertical space taken by the header and the CPU/GPU row, used to size the
 #: stacked Network panel in compact mode.
@@ -65,6 +70,13 @@ DISK_COMPACT_MIN_HEIGHT = 5
 
 #: The gap between the two columns of the compact Disk panel.
 DISK_COLUMN_GAP = 2
+
+#: The width of the label column of the Disk panel.
+DISK_LABEL_WIDTH = 6
+
+#: The room that the Disk panel needs beside the label column: the padding of
+#: the panel, the label column and the space for the value.
+DISK_BAR_WIDTH = 19
 
 #: The share of the width that the Disk panel gets, the Log panel takes the
 #: rest (the messages are longer than the values).
@@ -131,7 +143,7 @@ def build_snapshot(
     # The header, the date, the help line and the blank line below them.
     # The coloured clock is one line taller than the art itself (the theme
     # writes a newline behind every row), the budget has to count it (D1).
-    header_height = _header_height(clock_render)
+    header_height = _header_height(clock_render, header_width)
 
     if network_info is None:
         bottom = _bottom_panels(cpu_info, gpu_info, compact, terminal_width)
@@ -735,14 +747,16 @@ def _network_row(network_info: NetworkInfo, label: str) -> tuple[str, str, str]:
     return label, value, style
 
 
-def _header_height(clock_render: Text) -> int:
+def _header_height(clock_render: Text, width: int) -> int:
     """The height of the header: the clock, the date, the help line, the blank.
 
     The coloured clock is one line taller than the art itself (the theme
     writes a newline behind every row), the budget has to count the clock as
-    it is rendered and not the art (D1).
+    it is rendered and not the art (D1). A terminal that is narrower than
+    the art wraps the clock, then the clock takes even more lines (D1).
     """
-    return len(clock_render.plain.split("\n")) + 3
+    lines = clock_render.wrap(_MEASURE_CONSOLE, width, justify="center", overflow="fold")
+    return len(lines) + 3
 
 
 def _free_height(terminal_height: int | None, used: int) -> int:
@@ -828,13 +842,35 @@ def _disk_panel_entry(
     rows = _disk_rows(disk_info)
     if height >= DISK_PANEL_MIN_HEIGHT:
         width = _disk_panel_width(terminal_width)
-        return _disk_panel(disk_info, rows, height, width, columns=1), width
+        if _disk_single_column_fits(rows, width, disk_info.use_percent):
+            return _disk_panel(disk_info, rows, height, width, columns=1), width
     if height >= DISK_COMPACT_MIN_HEIGHT:
         # Two columns of fields, the panel takes half of the width.
         width = _disk_panel_width(terminal_width, half=True)
         if _disk_columns_fit(rows, width):
             return _disk_panel(disk_info, rows, height, width, columns=2), width
     return None
+
+
+def _disk_single_column_fits(
+    rows: list[tuple[str, str, str]],
+    width: int | None,
+    use_percent: float | None = None,
+) -> bool:
+    """Whether one field per row fits into the panel without a cut value.
+
+    A narrow panel would cut the values off with an ellipsis, then the panel
+    gets the two columns of the compact layout or nothing at all (D1).
+    """
+    if width is None:
+        return True
+    value_width = max(len(value) for _label, value, _style in rows)
+    needed = DISK_LABEL_WIDTH + value_width
+    bar_width = width - DISK_BAR_WIDTH
+    if use_percent is not None and bar_width >= 4:
+        # The Use% row shows a bar with the value behind it.
+        needed = max(needed, bar_width + 2 + len(f"{use_percent:.1f}%"))
+    return _panel_content_width(width) >= needed
 
 
 def _disk_columns_fit(rows: list[tuple[str, str, str]], width: int | None) -> bool:
@@ -887,7 +923,7 @@ def _disk_panel(
 
     bar_width = 0
     if width:
-        bar_width = width - 4 - 6 - 9
+        bar_width = width - DISK_BAR_WIDTH
 
     table = Table.grid(expand=True)
     table.add_column(width=6)

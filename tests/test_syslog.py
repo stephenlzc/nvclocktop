@@ -297,6 +297,88 @@ def test_no_helper_is_started_after_the_shutdown(monkeypatch):
     assert error
 
 
+def test_a_helper_that_is_started_during_the_cleanup_does_not_stay_behind(monkeypatch):
+    """D2: a helper that is started while the cleanup runs is stopped.
+
+    The check of the shutdown flag, the start of the process and the
+    registration of the handle are one critical section. The cleanup at the
+    exit waits for it, a helper can therefore never be registered behind the
+    back of the cleanup and stay behind as an orphan (D2).
+    """
+    started = threading.Event()
+    release = threading.Event()
+    helpers: list = []
+    real_popen = subprocess.Popen
+
+    def popen(args, **kwargs):
+        # The worker holds the lock while the process is started.
+        started.set()
+        release.wait(3.0)
+        process = real_popen(
+            ["/bin/sleep", "30"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        )
+        helpers.append(process)
+        return process
+
+    monkeypatch.setattr(syslog.subprocess, "Popen", popen)
+    flag = threading.Event()
+    monkeypatch.setattr(syslog, "_SHUTDOWN", flag)
+
+    worker = threading.Thread(target=syslog._run_log_command, args=(["log", "show"],))
+    worker.start()
+    assert started.wait(3.0), "the worker did not start the helper"
+
+    # The cleanup runs while the worker starts the helper.
+    cleanup = threading.Thread(target=syslog.shutdown)
+    cleanup.start()
+    time.sleep(0.05)
+    release.set()
+    worker.join(5)
+    cleanup.join(5)
+
+    assert helpers, "the helper was not started"
+    for process in helpers:
+        assert process.poll() is not None, "the helper is still running"
+    assert not syslog._HELPER_PROCESSES
+    assert flag.is_set()
+
+
+def test_the_helper_is_stopped_when_the_timer_cannot_start(monkeypatch):
+    """D2: a helper without a timeout is stopped right away."""
+    helper = subprocess.Popen(
+        ["/bin/sleep", "30"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+    )
+
+    class _BrokenTimer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+        def cancel(self):
+            pass
+
+    def popen(args, **kwargs):
+        return helper
+
+    monkeypatch.setattr(syslog.subprocess, "Popen", popen)
+    monkeypatch.setattr(syslog.threading, "Timer", _BrokenTimer)
+    flag = threading.Event()
+    monkeypatch.setattr(syslog, "_SHUTDOWN", flag)
+    try:
+        output = syslog._run_log_command(["log", "show"])
+
+        assert output is None
+        assert helper.poll() is not None, "the helper is still running"
+        assert not syslog._HELPER_PROCESSES
+    finally:
+        try:
+            helper.kill()
+        except OSError:
+            pass
+
+
 # --- the cache ---------------------------------------------------------------
 
 
@@ -456,6 +538,148 @@ def test_a_continuation_line_belongs_to_the_record():
     assert "the second part" in lines[0].text
 
 
+def test_a_continuation_that_looks_like_a_header_is_kept():
+    """D3/AC-37: a continuation line is never a header.
+
+    The word "Timestamp" at the start of a continuation line belongs to the
+    record above it, the header is only a header in front of the first
+    record.
+    """
+    output = (
+        "2026-11-27 12:01:02.000 E  kernel[0:1] one\n"
+        "Timestamp details of the same record\n"
+        "2026-11-27 12:01:03.000 E  kernel[0:2] two\n"
+    )
+
+    lines = syslog.parse_log_output(output)
+
+    assert len(lines) == 2
+    assert "Timestamp details" in lines[0].text
+    assert "Timestamp" not in lines[1].text
+
+
+def test_a_continuation_that_looks_like_a_marker_is_kept():
+    """D3/AC-37: a continuation line with the marker of a journal is kept."""
+    output = (
+        "2026-11-27 12:01:02.000 E  kernel[0:1] one\n"
+        "-- extra detail --\n"
+        "2026-11-27 12:01:03.000 E  kernel[0:2] two\n"
+    )
+
+    lines = syslog.parse_log_output(output)
+
+    assert len(lines) == 2
+    assert "extra detail" in lines[0].text
+
+
+def test_the_system_log_file_counts_the_records(monkeypatch, tmp_path):
+    """D3/AC-37: the file fallback counts the records, not the lines.
+
+    A line without a timestamp continues the record above it.
+    """
+    path = tmp_path / "syslog"
+    path.write_text(
+        "Nov 27 12:01:00 host sshd[1]: the first message\n"
+        "the continuation of the first message\n"
+        "Nov 27 12:01:01 host sshd[1]: the second message\n",
+        encoding="utf-8",
+    )
+
+    lines = syslog.read_syslog_tail(str(path))
+
+    assert lines is not None
+    assert len(lines) == 2
+    assert "continuation" in lines[0].text
+    assert lines[1].text.endswith("the second message")
+
+
+def test_the_journal_counts_the_records(monkeypatch):
+    """D3/AC-37: the journal counts the records, not the lines."""
+    _fake_popen(
+        monkeypatch,
+        "2026-11-27T12:01:00+0800 host sshd[1]: the first message\n"
+        "the continuation of the first message\n"
+        "2026-11-27T12:01:01+0800 host sshd[1]: the second message\n",
+    )
+    monkeypatch.setattr(syslog.platform, "system", lambda: "Linux")
+
+    lines, error = syslog.fetch_log_lines()
+
+    assert error is None
+    assert len(lines) == 2
+    assert "continuation" in lines[0].text
+
+
+def test_the_short_window_is_not_replaced_by_an_empty_long_window(monkeypatch):
+    """D3/AC-37: an empty long window does not throw the short one away."""
+    outputs = {
+        "10s": "2026-11-27 12:01:02.000 E  kernel[0:1] one\n"
+        "2026-11-27 12:01:03.000 E  kernel[0:2] two\n",
+        "1m": "Timestamp               Ty Process[PID:TID]\n",
+    }
+    calls: list = []
+
+    def popen(args, **kwargs):
+        calls.append(args)
+        window = args[args.index("--last") + 1]
+        return _FakeProcess(args, outputs[window])
+
+    monkeypatch.setattr(syslog.subprocess, "Popen", popen)
+    monkeypatch.setattr(syslog.platform, "system", lambda: "Darwin")
+
+    lines, error = syslog.fetch_log_lines()
+
+    assert error is None
+    assert len(lines) == 2
+    assert [call[call.index("--last") + 1] for call in calls] == ["10s", "1m"]
+
+
+def test_the_short_window_is_kept_when_the_long_window_fails(monkeypatch):
+    """D3/AC-37: a failed long window does not throw the short one away."""
+    outputs = {
+        "10s": "2026-11-27 12:01:02.000 E  kernel[0:1] one\n"
+        "2026-11-27 12:01:03.000 E  kernel[0:2] two\n",
+        "1m": None,
+    }
+
+    def popen(args, **kwargs):
+        window = args[args.index("--last") + 1]
+        if outputs[window] is None:
+            return _FakeProcess(args, "", returncode=1)
+        return _FakeProcess(args, outputs[window])
+
+    monkeypatch.setattr(syslog.subprocess, "Popen", popen)
+    monkeypatch.setattr(syslog.platform, "system", lambda: "Darwin")
+
+    lines, error = syslog.fetch_log_lines()
+
+    assert error is None
+    assert len(lines) == 2
+
+
+def test_the_long_window_replaces_the_short_one_with_more_records(monkeypatch):
+    """D3/AC-37: more records in the long window win."""
+    outputs = {
+        "10s": "2026-11-27 12:01:02.000 E  kernel[0:1] one\n",
+        "1m": "".join(
+            f"2026-11-27 12:01:{index:02d}.000 E  kernel[0:{index}] line {index}\n"
+            for index in range(5)
+        ),
+    }
+
+    def popen(args, **kwargs):
+        window = args[args.index("--last") + 1]
+        return _FakeProcess(args, outputs[window])
+
+    monkeypatch.setattr(syslog.subprocess, "Popen", popen)
+    monkeypatch.setattr(syslog.platform, "system", lambda: "Darwin")
+
+    lines, error = syslog.fetch_log_lines()
+
+    assert error is None
+    assert len(lines) == 5
+
+
 def test_a_long_message_is_cut_off_while_parsing():
     """D4/NFR-9: the cache never holds a long message."""
     output = "2026-11-27 12:01:02.000 E  kernel[0:1] " + ("x" * 300_000) + "\n"
@@ -488,6 +712,69 @@ def test_only_the_tail_of_the_output_is_read():
 
     assert len(syslog._read_tail(io.BytesIO(payload.encode()), 1000)) == 1000
     assert syslog._read_tail(io.BytesIO(payload.encode()), 1024 * 1024) == payload
+
+
+def _filler(size: int) -> str:
+    """Lines that are no records."""
+    line = "f" * 99 + "\n"
+    return line * (size // len(line))
+
+
+def test_the_tail_keeps_the_last_bytes_exactly():
+    """D4: the tail is exactly the last bytes, nothing less.
+
+    A byte more than the limit must not throw a whole block of the tail
+    away.
+    """
+    limit = syslog.MAX_OUTPUT_BYTES
+    payload = b"x" * (limit + 1)
+
+    tail = syslog._read_tail(io.BytesIO(payload), limit)
+
+    assert len(tail) == limit
+    assert tail == "x" * limit
+
+
+def test_the_tail_finds_the_record_that_the_cut_cuts_in_half():
+    """D4: the cut moves back to the head of the newest record.
+
+    The head of the newest record is before the cut of the tail, the parser
+    would drop the record without it. The cut moves back to the head, the
+    slack of the limit makes that possible.
+    """
+    limit = 4096
+    record = "2026-11-27 12:01:02.000 E  kernel[0:1] the newest message\n"
+    payload = _filler(200) + record + _filler(8000)
+
+    tail = syslog._read_tail(io.BytesIO(payload.encode()), limit)
+    lines = syslog.parse_log_output(tail)
+
+    assert len(lines) == 1
+    assert "the newest message" in lines[0].text
+
+
+def test_the_tail_never_grows_over_the_hard_cap():
+    """D4: the tail stays under the limit and the slack."""
+    limit = 4096
+    payload = ("2026-11-27 12:01:02.000 E  kernel[0:1] " + "y" * 5000 + "\n").encode()
+
+    tail = syslog._read_tail(io.BytesIO(payload), limit)
+
+    assert len(tail) <= limit + syslog.MAX_OUTPUT_SLACK_BYTES
+
+
+def test_the_newest_record_survives_the_cut():
+    """D4: the newest record is found even when the output is over the cap."""
+    limit = syslog.MAX_OUTPUT_BYTES
+    record = "2026-11-27 12:01:02.000 E  kernel[0:1] the newest message\n"
+    filler = _filler(limit + 1 - 65_000 - len(record))
+    payload = filler + record + "z" * 65_000
+
+    tail = syslog._read_tail(io.BytesIO(payload.encode()), limit)
+    lines = syslog.parse_log_output(tail)
+
+    assert len(lines) == 1
+    assert "the newest message" in lines[0].text
 
 
 def test_a_long_line_is_cut_off():

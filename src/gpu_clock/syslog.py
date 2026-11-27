@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import atexit
 from dataclasses import dataclass
+import os
 import platform
 import re
 import subprocess
@@ -40,12 +41,20 @@ MAX_LOG_MESSAGE_LENGTH = 512
 #: of the output is kept, the command may write megabytes.
 MAX_OUTPUT_BYTES = 2 * 1024 * 1024
 
+#: The bytes that are read in addition to the limit. They make it possible to
+#: find the head of a record that the cut of the tail cuts in half (D4).
+MAX_OUTPUT_SLACK_BYTES = 64 * 1024
+
 #: The windows of the macOS log, a short one first (D5, the output of a
 #: minute is megabytes), the longer one when the short one is too quiet.
 MACOS_LOG_WINDOWS = ("10s", "1m")
 
 #: The file that is read when there is no journal (FR-4.2).
 SYSLOG_PATH = "/var/log/syslog"
+
+#: The bytes of the system log file that are read. The file can be big, only
+#: the last records are needed (NFR-9).
+LOG_FILE_TAIL_BYTES = 64 * 1024
 
 LEVEL_ERROR = "error"
 LEVEL_WARNING = "warning"
@@ -67,6 +76,14 @@ LEVEL_STYLES = {
 _RECORD_START_RE = re.compile(
     r"^(?:\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}"
     r"|[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})"
+)
+
+#: The same rule on the raw bytes, it finds the records inside the tail of
+#: the output (D4).
+_RECORD_START_BYTES_RE = re.compile(
+    rb"^(?:\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}"
+    rb"|[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})",
+    re.MULTILINE,
 )
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -200,15 +217,22 @@ def parse_log_output(output: str, limit: int = LOG_LINE_COUNT) -> tuple[LogLine,
 
     A record starts with a timestamp, a line without one continues the record
     above it. The table header of the compact style is not a record and is
-    dropped.
+    dropped. The header is only a header before the first record: a
+    continuation line that starts with the same word belongs to the record
+    above it (D3, AC-37).
     """
     records: list[str] = []
+    seen_record = False
     for raw in output.splitlines():
         text = raw.strip()
-        if not text or _is_header(text):
+        if not text:
+            continue
+        if not seen_record and _is_header(text):
+            # The table header, it stands in front of the first record.
             continue
         if _is_record_start(text):
             records.append(text)
+            seen_record = True
         elif records:
             # A continuation line belongs to the record above it.
             records[-1] = f"{records[-1]} {text}"
@@ -332,7 +356,9 @@ def _fetch_macos_lines() -> tuple[LogLine, ...]:
     """The macOS log, a short window first (D5).
 
     The window of a minute writes megabytes, the window of ten seconds is
-    enough for a busy machine. A quiet machine gets the longer window.
+    enough for a busy machine. A quiet machine gets the longer window. The
+    records of the short window stay when the longer window has nothing to
+    add (D3, AC-37).
     """
     lines: tuple[LogLine, ...] = ()
     for window in MACOS_LOG_WINDOWS:
@@ -341,8 +367,12 @@ def _fetch_macos_lines() -> tuple[LogLine, ...]:
             break
         output = _run_log_command(["log", "show", "--last", window, "--style", "compact"])
         if output is None:
+            # The command failed or timed out, the old records stay.
             continue
-        lines = parse_log_output(output)
+        candidates = parse_log_output(output)
+        if len(candidates) > len(lines):
+            # Only more records replace the ones that are already there.
+            lines = candidates
         if len(lines) >= LOG_LINE_COUNT:
             break
     return lines
@@ -355,23 +385,20 @@ def _run_log_command(args: list[str]) -> str | None:
     only this process is terminated when the program exits, a process that
     somebody else started with the same name stays alive (D2).
     """
-    if _SHUTDOWN.is_set():
-        # The program is on its way out, no new helper is started (D2).
-        return None
-    try:
-        process = subprocess.Popen(
-            args,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            shell=False,
-        )
-    except OSError:
+    process = _start_helper(args)
+    if process is None:
         return None
 
-    _register_process(process)
     timer = threading.Timer(LOG_TIMEOUT_SECONDS, _terminate_process, args=(process,))
     timer.daemon = True
-    timer.start()
+    try:
+        timer.start()
+    except RuntimeError:
+        # The timer could not be started, the helper is stopped right away so
+        # that it does not stay behind without a timeout (D2).
+        _terminate_process(process)
+        _unregister_process(process)
+        return None
     try:
         output = _read_tail(process.stdout, MAX_OUTPUT_BYTES)
         process.wait(timeout=LOG_TIMEOUT_SECONDS + 0.5)
@@ -387,26 +414,59 @@ def _run_log_command(args: list[str]) -> str | None:
     return output
 
 
+def _start_helper(args: list[str]) -> subprocess.Popen | None:
+    """Start the helper and register it in one critical section (D2).
+
+    The check of the shutdown flag, the start of the process and the
+    registration of the handle happen under the same lock as the cleanup at
+    the exit. A helper can therefore never be started behind the back of the
+    cleanup and stay behind as an orphan (D2, AC-37).
+    """
+    with _HELPER_LOCK:
+        if _SHUTDOWN.is_set():
+            # The program is on its way out, no new helper is started (D2).
+            return None
+        try:
+            process = subprocess.Popen(
+                args,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+            )
+        except OSError:
+            return None
+        _HELPER_PROCESSES.add(process)
+        if _SHUTDOWN.is_set():
+            # The cleanup ran while the process was started, it is stopped
+            # right away (D2).
+            _terminate_process(process)
+            _HELPER_PROCESSES.discard(process)
+            return None
+        return process
+
+
 def _read_tail(stream, limit: int) -> str:
     """Read a stream and keep the last bytes of it (D4).
 
     The command may write megabytes, only the tail is kept in the memory.
+    The tail is exactly the last ``limit`` bytes. A little more is read, so
+    that a record that the cut cuts in half can be found again.
     """
     if stream is None:
         return ""
     if limit <= 0:
         return ""
-    chunks: list[bytes] = []
-    size = 0
+    keep = limit + MAX_OUTPUT_SLACK_BYTES
+    buffer = bytearray()
     try:
         while True:
             chunk = stream.read(65536)
             if not chunk:
                 break
-            chunks.append(chunk)
-            size += len(chunk)
-            while size > limit and len(chunks) > 1:
-                size -= len(chunks.pop(0))
+            buffer.extend(chunk)
+            if len(buffer) > keep:
+                # Only the tail is kept, the command may write megabytes.
+                del buffer[: len(buffer) - keep]
     except (OSError, ValueError):
         pass
     finally:
@@ -414,17 +474,32 @@ def _read_tail(stream, limit: int) -> str:
             stream.close()
         except (OSError, ValueError):
             pass
-    data = b"".join(chunks)
-    if len(data) > limit:
-        # The last block alone may be bigger than the limit.
-        data = data[-limit:]
-    return data.decode("utf-8", "replace")
+    return _cut_at_record(bytes(buffer), limit)
+
+
+def _cut_at_record(data: bytes, limit: int) -> str:
+    """Cut the data at the start of a record (D4).
+
+    The cut of the tail may fall into a record. The head of that record is
+    before the cut, the parser would drop the record without it. When the
+    newest record was cut in half, the cut moves back to its head, at most
+    ``MAX_OUTPUT_SLACK_BYTES`` further (D4, AC-37).
+    """
+    if len(data) <= limit:
+        return data.decode("utf-8", "replace")
+
+    boundary = len(data) - limit
+    starts = [match.start() for match in _RECORD_START_BYTES_RE.finditer(data)]
+    if starts and starts[-1] < boundary:
+        # The newest record was cut in half, the cut moves back to its head.
+        boundary = starts[-1]
+    return data[boundary:].decode("utf-8", "replace")
 
 
 #: The helper processes that this module started. Only these handles are
 #: terminated when the program exits (D2).
 _HELPER_PROCESSES: set[subprocess.Popen] = set()
-_HELPER_LOCK = threading.Lock()
+_HELPER_LOCK = threading.RLock()
 
 #: Set when the program exits. No helper is started after that, a worker that
 #: is still running must not open a new command (D2).
@@ -432,11 +507,11 @@ _SHUTDOWN = threading.Event()
 
 
 def _register_process(process: subprocess.Popen) -> None:
-    if _SHUTDOWN.is_set():
-        # The program is on its way out, the helper is stopped right away.
-        _terminate_process(process)
-        return
     with _HELPER_LOCK:
+        if _SHUTDOWN.is_set():
+            # The program is on its way out, the helper is stopped right away.
+            _terminate_process(process)
+            return
         _HELPER_PROCESSES.add(process)
 
 
@@ -461,11 +536,16 @@ def terminate_helper_processes() -> None:
 def shutdown() -> None:
     """Stop the helpers when the program exits (D2).
 
-    The flag keeps a worker that is still running from opening a new command
-    after the cleanup.
+    The flag and the cleanup happen under the same lock as the start of a
+    helper. A worker that is still running can therefore neither start a new
+    command after the cleanup nor register a helper behind its back (D2).
     """
-    _SHUTDOWN.set()
-    terminate_helper_processes()
+    with _HELPER_LOCK:
+        _SHUTDOWN.set()
+        processes = list(_HELPER_PROCESSES)
+        _HELPER_PROCESSES.clear()
+    for process in processes:
+        _terminate_process(process)
 
 
 def _terminate_process(process: subprocess.Popen) -> None:
@@ -489,12 +569,25 @@ atexit.register(shutdown)
 
 
 def read_syslog_tail(path: str = SYSLOG_PATH) -> tuple[LogLine, ...] | None:
-    """The last lines of the system log file, read only (FR-4.3)."""
+    """The last lines of the system log file, read only (FR-4.3).
+
+    The file is read from the end, only the last records are needed. The
+    records are read like the records of a command: a line with a timestamp
+    starts a record, a line without one continues it (D3, AC-37).
+    """
     try:
-        with open(path, encoding="utf-8", errors="replace") as handle:
-            lines = handle.readlines()
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            start = max(0, size - LOG_FILE_TAIL_BYTES)
+            handle.seek(start)
+            data = handle.read()
     except OSError:
         return None
-    return tuple(
-        parse_log_line(line) for line in lines[-LOG_LINE_COUNT:] if line.strip()
-    )
+
+    text = data.decode("utf-8", "replace")
+    lines = text.splitlines()
+    if start > 0 and lines:
+        # The first line may be cut off, it is not a record.
+        lines = lines[1:]
+    return parse_log_output("\n".join(lines))

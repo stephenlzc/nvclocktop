@@ -297,7 +297,25 @@ def test_the_header_budget_counts_the_coloured_clock(fixed_clock):
     rendered_lines = len(console.file.getvalue().splitlines())
 
     # The clock, the date, the help line and the blank line below them.
-    assert layout._header_height(clock) == rendered_lines + 3
+    assert layout._header_height(clock, 140) == rendered_lines + 3
+
+
+def test_the_header_budget_counts_the_wrapped_clock(fixed_clock):
+    """D1: a narrow terminal wraps the clock, the budget counts the lines.
+
+    The art of the clock is wider than a narrow terminal, the clock is
+    wrapped then and takes more than one line per row of the art.
+    """
+    art, widths = render_time_cells("07:20:09 PM", font="standard")
+    clock = clock_text(art, "rainbow", widths)
+
+    console = Console(width=70, height=40, file=io.StringIO())
+    console.print(Align.center(clock, width=70))
+    rendered_lines = len(console.file.getvalue().splitlines())
+
+    # The clock is really wrapped, the budget has to see that.
+    assert rendered_lines > len(clock.plain.split("\n"))
+    assert layout._header_height(clock, 70) == rendered_lines + 3
 
 
 @pytest.mark.parametrize(("width", "height"), BUDGET_SIZES)
@@ -335,6 +353,37 @@ def test_a_short_terminal_keeps_the_disk_fields(fixed_clock):
     assert "…" not in panel
     assert "1024.0 GB" in panel
     assert "50.0%" in panel
+
+
+#: The narrow screens of the third round.
+NARROW_SIZES = [(54, 48), (60, 40), (70, 40), (80, 40)]
+
+
+@pytest.mark.parametrize(("width", "height"), NARROW_SIZES)
+def test_a_narrow_screen_cuts_no_value_off(fixed_clock, width, height):
+    """D1: a narrow screen cuts no value of the Disk panel off.
+
+    A panel that does not fit is not shown at all, a panel that is shown has
+    all its values (AC-29).
+    """
+    rendered = _render(width, height, disk_info=_disk_info(), log_info=_log_info())
+    panel = "\n".join(_panel_lines(rendered, "Disk"))
+
+    # The output never grows over the terminal (D1).
+    assert len(rendered.splitlines()) <= height
+
+    if not panel:
+        # The panel is not there at all, no half panel is left over.
+        assert "Disk" not in rendered
+        return
+
+    for label in ("Total", "Used", "Avail", "Use%", "Read", "Write"):
+        assert label in panel, f"{label} is missing at {width}x{height}"
+    # No value is cut off with an ellipsis (AC-29).
+    assert "…" not in panel
+    assert "1024.0 GB" in panel
+    assert "2.0 KB/s" in panel
+    assert "512 B/s" in panel
 
 
 # --- the style of a missing value (D5) ----------------------------------------
