@@ -11,9 +11,11 @@ from rich.table import Table
 from rich.text import Text
 
 from gpu_clock.cpu import CpuInfo
+from gpu_clock.disk import DiskInfo
 from gpu_clock.figlet import render_time_cells
 from gpu_clock.gpu import GpuInfo
 from gpu_clock.net import NetworkInfo, format_bytes, format_rate
+from gpu_clock.syslog import MAX_LOG_LINE_LENGTH, LEVEL_STYLES, LogInfo, truncate_log_line
 from gpu_clock.theme import clock_text
 
 
@@ -41,6 +43,19 @@ NETWORK_MANDATORY_ROWS = ("If", "IPv4", "Up", "Down")
 
 #: The marker that shows that a row did not fit into the panel (R4-4).
 NETWORK_MISSING_MARKER = "…"
+
+#: The rows of the Disk panel (FR-3.5, FR-6.6).
+DISK_ROWS = ("Total", "Used", "Avail", "Use%", "Read", "Write")
+
+#: The priority of the Disk rows when the panel is too short (section 3.3).
+DISK_ROW_PRIORITY = ("Use%", "Read", "Write", "Total", "Used", "Avail")
+
+#: The smallest height of the Disk/Log row, two rows of content plus borders.
+DISK_LOG_MIN_HEIGHT = 4
+
+#: The share of the width that the Disk panel gets, the Log panel takes the
+#: rest (the messages are longer than the values).
+DISK_WIDTH_SHARE = 3
 
 #: Reserved width of the rate rows. The layout must not depend on the value of
 #: the current rate, ``9.9 KB/s`` must not move the panel (R2-4).
@@ -75,6 +90,8 @@ def build_snapshot(
     terminal_width: int | None = None,
     terminal_height: int | None = None,
     network_info: NetworkInfo | None = None,
+    disk_info: DiskInfo | None = None,
+    log_info: LogInfo | None = None,
 ) -> Group:
     if isinstance(show_help, NetworkInfo):
         # Tolerate the network info being passed in the show_help position.
@@ -97,29 +114,54 @@ def build_snapshot(
     if show_help:
         return Group(header, Text(""), _help_panel(compact))
 
+    # The header, the date, the help line and the blank line below them.
+    header_height = len(time_art.split("\n")) + 3
+
     if network_info is None:
-        return Group(
-            header,
-            Text(""),
-            _bottom_panels(cpu_info, gpu_info, compact, terminal_width),
+        bottom = _bottom_panels(cpu_info, gpu_info, compact, terminal_width)
+        row = _disk_log_row(
+            disk_info,
+            log_info,
+            terminal_width,
+            compact,
+            _free_height(terminal_height, header_height + _panel_height(compact)),
         )
+        if row is None:
+            # Without the Disk and the Log panel the layout is the one of
+            # v1.0, byte for byte.
+            return Group(header, Text(""), bottom)
+        return Group(header, Text(""), bottom, row)
 
     stacked = _network_is_stacked(
         compact, terminal_height, terminal_width, network_info, cpu_info is not None
     )
     if stacked:
         bottom = _bottom_panels(cpu_info, gpu_info, compact, terminal_width)
-        return Group(
+        network_height = _stacked_network_height(terminal_height, compact)
+        row = _disk_log_row(
+            disk_info,
+            log_info,
+            terminal_width,
+            compact,
+            _free_height(
+                terminal_height,
+                header_height + _panel_height(compact) + network_height,
+            ),
+        )
+        parts = [
             header,
             Text(""),
             bottom,
             _network_panel(
                 network_info,
                 compact,
-                height=_stacked_network_height(terminal_height, compact),
+                height=network_height,
                 width=terminal_width,
             ),
-        )
+        ]
+        if row is not None:
+            parts.append(row)
+        return Group(*parts)
 
     widths = _network_column_widths(terminal_width, compact, cpu_info is not None, network_info)
     bottom = Table.grid(expand=True)
@@ -153,7 +195,16 @@ def build_snapshot(
     )
     bottom.add_row(*row)
 
-    return Group(header, Text(""), bottom)
+    disk_log = _disk_log_row(
+        disk_info,
+        log_info,
+        terminal_width,
+        compact,
+        _free_height(terminal_height, header_height + _panel_height(compact)),
+    )
+    if disk_log is None:
+        return Group(header, Text(""), bottom)
+    return Group(header, Text(""), bottom, disk_log)
 
 
 def _bottom_panels(
@@ -666,6 +717,161 @@ def _network_row(network_info: NetworkInfo, label: str) -> tuple[str, str, str]:
     if value == "N/A":
         style = "dim"
     return label, value, style
+
+
+def _free_height(terminal_height: int | None, used: int) -> int:
+    """The lines that are left for the Disk and the Log row."""
+    if terminal_height is None:
+        return _panel_height(False)
+    return max(0, terminal_height - used)
+
+
+def _disk_log_row(
+    disk_info: DiskInfo | None,
+    log_info: LogInfo | None,
+    terminal_width: int | None,
+    compact: bool,
+    available: int,
+) -> Table | None:
+    """The row with the Disk and the Log panel (Q-13).
+
+    The row sits below the CPU/Network/GPU row, the panels share the width
+    one to two. A terminal that is too short leaves the row out instead of
+    cutting a panel (section 3.3).
+    """
+    if disk_info is None and log_info is None:
+        return None
+    if available < DISK_LOG_MIN_HEIGHT:
+        # There is no room for the row, the panels stay away.
+        return None
+
+    height = min(_panel_height(compact), available)
+    panels: list[Panel] = []
+    widths: list[int | None] = []
+    if disk_info is not None:
+        panels.append(_disk_panel(disk_info, height, _panel_width(terminal_width, True), compact))
+        widths.append(_panel_width(terminal_width, True))
+    if log_info is not None:
+        panels.append(_log_panel(log_info, height, _panel_width(terminal_width, False), compact))
+        widths.append(_panel_width(terminal_width, False))
+
+    row = Table.grid(expand=True)
+    if terminal_width is None:
+        for index in range(len(panels)):
+            row.add_column(ratio=1 if index == 0 else 2)
+    else:
+        total = sum(width for width in widths if width is not None)
+        for index, width in enumerate(widths):
+            if index == len(widths) - 1:
+                # The last panel takes the rest of the width.
+                row.add_column(width=terminal_width - (total - (width or 0)))
+            else:
+                row.add_column(width=width)
+    row.add_row(*panels)
+    return row
+
+
+def _panel_width(terminal_width: int | None, disk: bool) -> int | None:
+    """The width of a panel of the Disk/Log row."""
+    if terminal_width is None:
+        return None
+    if disk:
+        return terminal_width // DISK_WIDTH_SHARE
+    return terminal_width - terminal_width // DISK_WIDTH_SHARE
+
+
+def _disk_panel(
+    disk_info: DiskInfo | None,
+    height: int,
+    width: int | None = None,
+    compact: bool = False,
+) -> Panel:
+    """The capacity of the home volume and the disk throughput (FR-3, FR-6)."""
+    rows = _disk_rows(disk_info)
+    available = max(1, height - 2)
+    selected = _select_disk_rows(rows, available)
+
+    bar_width = 0
+    if width:
+        bar_width = width - 4 - 6 - 9
+
+    table = Table.grid(expand=True)
+    table.add_column(width=6)
+    table.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
+    for label, value, style in selected:
+        if label == "Use%" and disk_info is not None and disk_info.use_percent is not None:
+            if bar_width >= 4:
+                table.add_row(
+                    Text(label, style="bold dim"),
+                    _status_bar(
+                        disk_info.use_percent,
+                        bar_width,
+                        "yellow",
+                        value_text=f"{disk_info.use_percent:.1f}%",
+                    ),
+                )
+                continue
+        table.add_row(Text(label, style="bold dim"), Text(value, style=style))
+    return Panel(table, title="Disk", box=box.SQUARE, height=height)
+
+
+def _disk_rows(disk_info: DiskInfo | None) -> list[tuple[str, str, str]]:
+    """The rows of the Disk panel, the values are plain text (FR-3.5)."""
+    if disk_info is None:
+        return []
+    use_percent = (
+        f"{disk_info.use_percent:.1f}%" if disk_info.use_percent is not None else "N/A"
+    )
+    return [
+        ("Total", format_bytes(disk_info.total), "cyan"),
+        ("Used", format_bytes(disk_info.used), "cyan"),
+        ("Avail", format_bytes(disk_info.free), "cyan"),
+        ("Use%", use_percent, "yellow"),
+        ("Read", format_rate(disk_info.read_bps), "green"),
+        ("Write", format_rate(disk_info.write_bps), "magenta"),
+    ]
+
+
+def _select_disk_rows(
+    rows: list[tuple[str, str, str]],
+    available: int,
+) -> list[tuple[str, str, str]]:
+    """The rows that fit into the panel, the priority decides (section 3.3)."""
+    by_label = {row[0]: row for row in rows}
+    keep = [label for label in DISK_ROW_PRIORITY if label in by_label][:available]
+    return [by_label[label] for label in DISK_ROWS if label in keep]
+
+
+def _log_panel(
+    log_info: LogInfo | None,
+    height: int,
+    width: int | None = None,
+    compact: bool = False,
+) -> Panel:
+    """The latest lines of the run log (FR-4).
+
+    A line that is too long is cut off, it never wraps and it never makes
+    the panel taller (FR-4.4).
+    """
+    available = max(1, height - 2)
+    lines = log_info.lines[-available:] if log_info is not None else ()
+    limit = MAX_LOG_LINE_LENGTH
+    if width:
+        limit = min(limit, max(1, width - 4))
+
+    table = Table.grid(expand=True)
+    table.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
+    if not lines:
+        table.add_row(Text("N/A", style="dim"))
+    else:
+        for line in lines:
+            table.add_row(
+                Text(
+                    truncate_log_line(line.text, limit),
+                    style=LEVEL_STYLES.get(line.level, "white"),
+                )
+            )
+    return Panel(table, title="Log", box=box.SQUARE, height=height)
 
 
 def _gpu_panel(

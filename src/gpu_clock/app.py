@@ -15,9 +15,11 @@ from rich.console import Console
 from rich.live import Live
 
 from gpu_clock.cpu import collect_cpu_info
+from gpu_clock.disk import DiskInfo, collect_disk_info
 from gpu_clock.gpu import collect_gpu_info
 from gpu_clock.layout import build_snapshot
 from gpu_clock.net import NetworkInfo, collect_network_info, wait_for_public_ip
+from gpu_clock.syslog import LogInfo, collect_log_lines, wait_for_log_lines
 
 
 QUIT_KEY = "quit"
@@ -25,6 +27,10 @@ HELP_KEY = "help"
 
 #: Upper bound for the public IP lookup in one shot mode.
 ONCE_PUBLIC_IP_WAIT = 1.5
+
+#: Upper bound for the log lookup in one shot mode, the command itself has a
+#: timeout of two seconds (NFR-9).
+ONCE_LOG_WAIT = 2.5
 
 
 def run_app(args: argparse.Namespace) -> int:
@@ -35,7 +41,21 @@ def run_app(args: argparse.Namespace) -> int:
             public_ipv4 = wait_for_public_ip(ONCE_PUBLIC_IP_WAIT)
             if public_ipv4 and network_info.public_ipv4 is None:
                 network_info = replace(network_info, public_ipv4=public_ipv4)
-        console.print(_build_current_snapshot(args, console=console, network_info=network_info))
+        log_info = _collect_log(args)
+        if log_info is not None:
+            # The log command runs in the background, the one shot mode waits
+            # for it so that the panel shows the messages (FR-4.7).
+            waited = wait_for_log_lines(ONCE_LOG_WAIT)
+            if waited.lines:
+                log_info = waited
+        console.print(
+            _build_current_snapshot(
+                args,
+                console=console,
+                network_info=network_info,
+                log_info=log_info,
+            )
+        )
         return 0
 
     refresh = _refresh_interval(args.refresh)
@@ -68,16 +88,38 @@ def _collect_network(args: argparse.Namespace) -> NetworkInfo | None:
     return collect_network_info()
 
 
+def _collect_disk(args: argparse.Namespace) -> DiskInfo | None:
+    """Collect the disk panel data unless the panel is disabled (Q-11)."""
+    if getattr(args, "no_disk", False):
+        return None
+    return collect_disk_info()
+
+
+def _collect_log(args: argparse.Namespace) -> LogInfo | None:
+    """Collect the log panel data unless the panel is disabled.
+
+    The log lines come from the cache, the command runs in the background
+    (FR-4.5).
+    """
+    if getattr(args, "no_log", False):
+        return None
+    return collect_log_lines()
+
+
 def _build_current_snapshot(
     args: argparse.Namespace,
     console: Console | None = None,
     show_help: bool = False,
     network_info: NetworkInfo | None = None,
+    log_info: LogInfo | None = None,
 ):
     cpu_info = None if args.no_cpu else collect_cpu_info()
     gpu_info = collect_gpu_info(include_processes=False)
     if network_info is None:
         network_info = _collect_network(args)
+    disk_info = _collect_disk(args)
+    if log_info is None:
+        log_info = _collect_log(args)
     terminal_width = console.size.width if console else None
     terminal_height = console.size.height if console else None
     return build_snapshot(
@@ -85,6 +127,8 @@ def _build_current_snapshot(
         cpu_info=cpu_info,
         gpu_info=gpu_info,
         network_info=network_info,
+        disk_info=disk_info,
+        log_info=log_info,
         show_help=show_help,
         terminal_width=terminal_width,
         terminal_height=terminal_height,

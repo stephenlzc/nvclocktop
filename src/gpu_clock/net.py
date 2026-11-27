@@ -815,6 +815,10 @@ def format_bytes(value: int | float | None) -> str:
     if size < 0:
         size = 0.0
     if size < 1024:
+        if 0 < size < 1:
+            # A positive value below one byte is shown as 1 B, a rate of
+            # "0 B/s" would be read as "no traffic at all" (FR-5.3, Q-15).
+            return "1 B"
         return f"{int(size)} B"
     if size < 1024**2:
         return f"{size / 1024:.1f} KB"

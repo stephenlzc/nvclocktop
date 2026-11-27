@@ -42,6 +42,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--no-cpu", action="store_true", help="Hide the CPU panel.")
     parser.add_argument("--no-network", action="store_true", help="Hide the Network panel.")
+    parser.add_argument(
+        "--no-disk",
+        action="store_true",
+        help="Hide the Disk panel, the disk read and write speed as well.",
+    )
+    parser.add_argument("--no-log", action="store_true", help="Hide the Log panel.")
     parser.add_argument("--no-processes", action="store_true", help="Hide the GPU process table.")
     parser.add_argument(
         "--once",

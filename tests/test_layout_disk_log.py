@@ -1,0 +1,309 @@
+"""The tests of the Disk and the Log panel in the layout."""
+
+from __future__ import annotations
+
+from argparse import Namespace
+from datetime import datetime
+import io
+import pathlib
+import subprocess
+import types
+
+import pytest
+from rich.console import Console
+
+from gpu_clock import layout
+from gpu_clock.cpu import CpuInfo
+from gpu_clock.disk import DiskInfo
+from gpu_clock.gpu import GpuInfo, GpuSummary
+from gpu_clock.net import InterfaceInfo, NetworkInfo
+from gpu_clock.syslog import LEVEL_ERROR, LEVEL_INFO, LogInfo, LogLine
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+#: The tag with the layout of v1.0, the layout must not change without it.
+BASELINE_TAG = "baseline-v1.0"
+
+LONG_LOG_LINE = "x" * 300
+
+
+@pytest.fixture
+def fixed_clock(monkeypatch):
+    """Freeze the snapshot clock so the rendered art is deterministic."""
+
+    class _FixedDatetime:
+        @staticmethod
+        def now():
+            return datetime(2026, 5, 14, 19, 20, 9)
+
+    monkeypatch.setattr(layout, "datetime", _FixedDatetime)
+    return datetime(2026, 5, 14, 19, 20, 9)
+
+
+def _disk_info() -> DiskInfo:
+    return DiskInfo(
+        available=True,
+        error=None,
+        total=1024**4,
+        used=512 * 1024**3,
+        free=512 * 1024**3,
+        use_percent=50.0,
+        read_bps=2048.0,
+        write_bps=512.0,
+    )
+
+
+def _log_info(count: int = 10, long_line: bool = False) -> LogInfo:
+    lines = []
+    for index in range(count):
+        text = LONG_LOG_LINE if long_line else f"12:01:{index:02d} the message {index}"
+        lines.append(LogLine(text=text, level=LEVEL_ERROR if index == 0 else LEVEL_INFO))
+    return LogInfo(available=True, error=None, lines=tuple(lines))
+
+
+def _network_info() -> NetworkInfo:
+    return NetworkInfo(
+        interfaces=(InterfaceInfo("en0", "192.168.31.51", "fe80::1c00:3dd6:7faa:4aef", True),),
+        default_interface="en0",
+        public_ipv4="203.0.113.7",
+        upload_bps=1.2 * 1024 * 1024,
+        download_bps=5.6 * 1024 * 1024,
+        bytes_sent=12 * 1024**3,
+        bytes_recv=104 * 1024**3,
+    )
+
+
+def _render(
+    width: int,
+    height: int,
+    disk_info: DiskInfo | None = None,
+    log_info: LogInfo | None = None,
+    module=layout,
+    v1_0: bool = False,
+) -> str:
+    """Render a snapshot with the given layout module."""
+    args = Namespace(clock="12h", show_seconds=True, font="terrace", theme="rainbow")
+    cpu_info = CpuInfo(
+        "Apple M4 Pro", 42.0, [10.0] * 12, 12.3, 24.0, (1.2, 1.5, 1.6), 14, 4.4, 45.0
+    )
+    gpu_info = GpuInfo(
+        True,
+        None,
+        [
+            GpuSummary(
+                "Apple M4 Pro",
+                33.0,
+                4096.0,
+                12288.0,
+                45.0,
+                5.2,
+                21.0,
+                30.0,
+                "1.0",
+                "Apple",
+                14,
+                "Unified",
+            )
+        ],
+        [],
+    )
+    console = Console(width=width, height=height, file=io.StringIO())
+    if v1_0:
+        # The layout of v1.0 does not know the Disk and the Log panel.
+        console.print(
+            module.build_snapshot(
+                args,
+                cpu_info,
+                gpu_info,
+                False,
+                width,
+                height,
+                _network_info(),
+            )
+        )
+        return console.file.getvalue()
+    console.print(
+        module.build_snapshot(
+            args,
+            cpu_info,
+            gpu_info,
+            False,
+            width,
+            height,
+            _network_info(),
+            disk_info,
+            log_info,
+        )
+    )
+    return console.file.getvalue()
+
+
+def _panel_lines(rendered: str, title: str) -> list[str]:
+    """The lines of the panel with the given title."""
+    body = rendered.splitlines()
+    tops = [line for line in body if line.startswith("┌") and title in line]
+    if not tops:
+        return []
+    top = tops[0]
+    title_index = top.index(title)
+    start = top.rindex("┌", 0, title_index)
+    end = top.index("┐", title_index)
+    lines = []
+    for line in body[body.index(top) + 1 :]:
+        if line.startswith("└"):
+            break
+        lines.append(line[start + 1 : end])
+    return lines
+
+
+# --- the panels --------------------------------------------------------------
+
+
+def test_the_disk_panel_shows_the_values(fixed_clock):
+    """AC-29: the Disk panel shows the capacity and the throughput."""
+    rendered = _render(140, 40, disk_info=_disk_info(), log_info=_log_info())
+    panel = "\n".join(_panel_lines(rendered, "Disk"))
+
+    for label in ("Total", "Used", "Avail", "Use%", "Read", "Write"):
+        assert label in panel, f"{label} is missing"
+    assert "50.0%" in panel
+    assert "1.0 TB" not in panel  # the unit is GB, the same as format_bytes
+    assert "1024.0 GB" in panel
+    assert "2.0 KB/s" in panel
+    assert "512 B/s" in panel
+
+
+def test_the_log_panel_shows_the_lines(fixed_clock):
+    """AC-37: at most ten lines, the newest ones."""
+    rendered = _render(140, 40, disk_info=_disk_info(), log_info=_log_info(10))
+    panel = _panel_lines(rendered, "Log")
+
+    messages = [line for line in panel if "the message" in line]
+    assert len(messages) == 10
+    assert "the message 9" in messages[-1]
+
+
+def test_the_log_panel_shows_n_a_without_a_cache(fixed_clock):
+    """FR-4.3/Q-10: without lines the panel shows N/A."""
+    rendered = _render(140, 40, disk_info=_disk_info(), log_info=LogInfo(True, None, ()))
+
+    assert "N/A" in "\n".join(_panel_lines(rendered, "Log"))
+
+
+def test_a_long_log_line_is_cut_off(fixed_clock):
+    """AC-42: a long line is cut off, the panel does not grow."""
+    rendered = _render(140, 40, disk_info=_disk_info(), log_info=_log_info(3, long_line=True))
+    panel = _panel_lines(rendered, "Log")
+    short = _render(140, 40, disk_info=_disk_info(), log_info=_log_info(3))
+
+    # The panel does not grow, the line is cut off (AC-42).
+    assert len(panel) == len(_panel_lines(short, "Log"))
+    assert any(line.rstrip().endswith("…") for line in panel)
+    assert all(len(line) <= 92 for line in panel)
+
+
+def test_the_disk_and_log_panels_can_be_switched_off(fixed_clock):
+    """AC-45/AC-46: without the data there is no panel."""
+    rendered = _render(140, 40)
+
+    assert "Disk" not in rendered
+    assert "Log" not in rendered
+
+
+# --- the layout --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("width", "height"), [(100, 40), (120, 40), (140, 40)])
+def test_the_three_columns_stay_next_to_each_other(fixed_clock, width, height):
+    """AC-1: the CPU, the Network and the GPU panel keep their row."""
+    rendered = _render(width, height, disk_info=_disk_info(), log_info=_log_info())
+    panel_lines = [line for line in rendered.splitlines() if "Network" in line]
+
+    assert panel_lines, "the Network panel is missing"
+    assert "CPU" in panel_lines[0]
+    assert "GPU" in panel_lines[0]
+    assert "…" not in rendered
+
+
+def test_a_short_terminal_keeps_the_core_rows(fixed_clock):
+    """AC-47: a short terminal keeps the v1.0 rows, the new panels fold away."""
+    rendered = _render(90, 24, disk_info=_disk_info(), log_info=_log_info())
+    lines = rendered.splitlines()
+
+    assert len(lines) == 24
+    assert "192.168.31.51" in rendered
+    assert "1.2 MB/s" in rendered
+    assert "5.6 MB/s" in rendered
+    # The Disk and the Log panel do not fit, they are left out (section 3.3).
+    assert "Disk" not in rendered
+    assert "Log" not in rendered
+
+
+def test_a_tall_terminal_shows_the_new_panels(fixed_clock):
+    """The Disk and the Log panel sit below the row of v1.0."""
+    rendered = _render(90, 40, disk_info=_disk_info(), log_info=_log_info())
+
+    assert "Disk" in rendered
+    assert "Log" in rendered
+    assert "Total" in rendered
+    assert "the message" in rendered
+
+
+# --- the comparison with v1.0 ------------------------------------------------
+
+
+def _baseline_layout_module():
+    """Load the layout module of the v1.0 tag."""
+    try:
+        source = subprocess.run(
+            ["git", "show", f"{BASELINE_TAG}:src/gpu_clock/layout.py"],
+            capture_output=True,
+            text=True,
+            check=True,
+            cwd=REPO_ROOT,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    module = types.ModuleType("baseline_layout")
+    exec(compile(source, "baseline_layout.py", "exec"), module.__dict__)
+    return module
+
+
+@pytest.mark.parametrize(("width", "height"), [(140, 40), (120, 40), (100, 40), (90, 24)])
+def test_the_layout_without_the_new_panels_is_the_v1_0_layout(fixed_clock, width, height):
+    """--no-disk --no-log must render exactly like v1.0 (the tag a4e172b).
+
+    The comparison is against the tag, not against HEAD: the tag keeps the
+    layout of v1.0.
+    """
+    baseline = _baseline_layout_module()
+    if baseline is None:
+        pytest.skip(f"git or the tag {BASELINE_TAG} is not available")
+
+    class _FixedDatetime:
+        @staticmethod
+        def now():
+            return datetime(2026, 5, 14, 19, 20, 9)
+
+    monkeypatch_target = baseline
+    monkeypatch_target.datetime = _FixedDatetime
+
+    current = _render(width, height)
+    old = _render(width, height, module=baseline, v1_0=True)
+
+    assert current == old, f"the layout changed at {width}x{height}"
+
+
+def test_the_baseline_tag_points_to_the_v1_0_commit():
+    """The tag is the comparison point of the layout."""
+    result = subprocess.run(
+        ["git", "rev-parse", BASELINE_TAG],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=REPO_ROOT,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "a4e172b10083372fcab97e964b4ccb2b65095dd3"
