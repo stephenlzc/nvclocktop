@@ -599,3 +599,386 @@ requests: [(0.01, 'https://api.ipify.org'), (600.01, 'https://api.ipify.org')]
 3. **AC-11：**另行授权后，仅向自有受控接收端持续传输并看 `Up > 0`；本轮没有上传。
 
 补充验证建议（不改变上表结论）：隔离机做物理断链／双口切换和实际 Linux `ip -o link show`；若需真实线级隐私证据，另在获准的抓包或代理环境验证，不把本轮内存 302 替身当真实抓包。
+
+## 第四轮复测
+
+**日期：2026-11-27；平台：Apple Silicon / macOS；范围：v1.0。结论：不建议 Quick 验收通过。** 17 通过、4 失败、3 需人工。三栏布局和退出误杀的主要复现已修；提交树默认 CLI 在本机仍受已有 CPU 崩溃影响，冷启动性能、未知载波和多地址同屏还有反例。仅使用现有公网 IP 端点做真实查询；其他网络输入为离线替身。无额外下载、无上传、无修改系统网卡。最终只追加本报告。
+
+### 1. Git 与测试原始输出
+
+`git log --oneline -5`：
+
+```text
+b56753e docs: v1.0/v1.1 需求文档与 Network 测试报告
+ec972d1 feat(network): 新增当前 IP 与流量面板(v1.0,含 D1-D7、R2、R3 修复)
+bad703b Fix rainbow clock glyph colors
+22f759c Merge remote-tracking branch 'origin/main'
+9014990 Fix PyPI README image links
+```
+
+`git tag -l` 输出 `baseline-pre-network`、`v1.0.0`、`v1.0.1`、`v1.0.2`。`main`、`baseline-pre-network`、`ec972d1^` 同指 `bad703b008a7f04557604ddd2f41db7221c8a563`；`b56753e^` 为 `ec972d1`；当前分支 `feature/network-ip-traffic` 指 `b56753e`。复测未提交、切换当前分支、推送或还原。</n+
+| 提交 | `git show --numstat`（新增／删除） |
+|---|---|
+| `ec972d1` | `src/gpu_clock/app.py` 22/1；`cli.py` 1/0；`layout.py` 424/12；`net.py` 1012/0；`tests/test_layout.py` 293/1；`tests/test_net.py` 1893/0。 |
+| `b56753e` | `docs/REQUIREMENTS_ip_traffic.md` 355/0；`docs/REQUIREMENTS_v1.1_disk_log_io.md` 453/0；`docs/TEST_REPORT_network.md` 601/0。 |
+
+验前 `git status --short --branch`：
+
+```text
+## feature/network-ip-traffic
+ M docs/RELEASE_NOTES.md
+ M scripts/render_readme_assets.py
+ M src/gpu_clock/cpu.py
+ M src/gpu_clock/theme.py
+ M tests/test_cpu.py
+ M tests/test_layout.py
+ M tests/test_theme.py
+?? tests/glyph_probe.py
+```
+
+`git diff baseline-pre-network ec972d1 --` 对上面除 `tests/test_layout.py` 的已列路径全部为空，`pyproject.toml` 也为空。`tests/test_layout.py` 对标签原有断言未删改；用户的逐字形配色用例只在工作区（见 §3）。因此在检查的范围内，提交没有混入列出的用户变化。文档提交包含需求和报告，复测没有改动需求。临时 detached worktree `/tmp/gpu-clock-r4.2qEnwu` 通过 `git worktree add --detach … ec972d1` 创建；用显式 `PYTHONPATH=<临时树>/src` 排除原目录 editable 安装串入。测后该树 `git status --short` 为空，`git worktree remove` 退出 0，列表恢复只有原工作区。
+
+两棵树均使用项目 `.venv`，执行 `python -m pytest -p no:cacheprovider` 和 `ruff check --no-cache src tests`。原始结果：
+
+```text
+============================= test session starts ==============================
+platform darwin -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0
+rootdir: /private/tmp/gpu-clock-r4.2qEnwu
+configfile: pyproject.toml
+testpaths: tests
+collected 187 items
+
+tests/test_app.py ...                                                    [  1%]
+tests/test_cli.py ..                                                     [  2%]
+tests/test_cpu.py ..                                                     [  3%]
+tests/test_figlet.py .                                                   [  4%]
+tests/test_gpu.py ...                                                    [  5%]
+tests/test_layout.py ..................................                  [ 24%]
+tests/test_net.py ...................................................... [ 52%]
+..................................................................       [ 88%]
+tests/test_theme.py ......................                               [100%]
+
+============================= 187 passed in 1.09s ==============================
+clean_pytest_rc=0
+All checks passed!
+clean_ruff_rc=0
+============================= test session starts ==============================
+platform darwin -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0
+rootdir: /Users/cong/Documents/AI_Project/gpu-clock
+configfile: pyproject.toml
+testpaths: tests
+collected 388 items
+
+tests/test_app.py ...                                                    [  0%]
+tests/test_cli.py ..                                                     [  1%]
+tests/test_cpu.py ...                                                    [  2%]
+tests/test_figlet.py .                                                   [  2%]
+tests/test_gpu.py ...                                                    [  3%]
+tests/test_layout.py ................................................... [ 16%]
+...........................................................              [ 31%]
+tests/test_net.py ...................................................... [ 45%]
+..................................................................       [ 62%]
+tests/test_theme.py .................................................... [ 75%]
+........................................................................ [ 94%]
+......................                                                   [100%]
+
+============================= 388 passed in 1.18s ==============================
+worktree_pytest_rc=0
+All checks passed!
+worktree_ruff_rc=0
+```
+
+### 2. R3-1～R3-7 定向复测
+
+| 旧缺陷 | 结论 | 独立证据 |
+|---|---|---|
+| R3-1 | 修复 | 每次先导入 Network、后启动无关 `/bin/sleep 7`。`--once --no-network --no-cpu` 与常驻（Network 打开）PTY 按 `Q` 均退出 0，无关子进程都存活；`H` 可用。测试随后仅清理自建子进程。受控慢自有 helper 仍可能短暂残留，见 R4-6。 |
+| R3-2 | 修复 | 内存 HTTP/HTTPS handler 跟踪 transport：`:0`、`:65536`、`:abc`、`:8443` 各 **1 次**；HTTP、外部 HTTPS、非配置路径、非配置 query 同样 **1 次**。配置内 ifconfig.me 和明确 `:443` 的正对照各 **2 次**。Socket 真连接已封住，记录仅 GET、无 body、固定 UA 与目标 Host。 |
+| R3-3 | 部分修复 | 明确 inactive＋保留 IPv4＋预填缓存＋增长计数 → 接口为空、Public/Up/Down 均 `None`、请求 0。只有 en7/`fe80::7` 且真实探测替身在 40 ms 后报告 active：冷 `--once` rc=0，显示 `If en7`、`IPv6 fe80::7`。未知/失败探测仍有反例，见 R4-3；等待时间见 R4-2。 |
+| R3-4 | 部分修复 | 单调时钟 1000 s 成功后断开、1002 s 重连，调用次数 `1→2`；拦截旧回包，在断开/重连后放行，旧值未写回。两旧口 UP 时 `en0→en7→None→None` 输出 `en0→en7→en7→en7`。但短 uptime、旧请求在飞、以及权威路由长期不刷新仍有例外，见 R4-5。 |
+| R3-5 | 指定三栏修复 | 短主地址／39 字符主 IPv6 在 100×40、120×40、140×40 均三栏，边框分别固定 `[0,29,30,57,58,99]`、`[0,34,35,67,68,119]`、`[0,39,40,77,78,139]`；3 个面板内均 0 个 `…`。主 IPv6 可由折行完整重组，固定窗口的长 GPU 名亦保留末尾 `Hardware Edition`。99×40/90×24 Network 整宽。多长地址同屏仍可静默丢行。 |
+| R3-6 | 单副口修复，组合未修 | 短主地址＋一个 39 字符 IPv6-only 副口，100/120/140×40 都能按 Network 实际边框内的续行完整重组，无 `…`。同屏长主 IPv6＋相同 Pub6＋两个长副口时，则出现无省略号的值裁切和整行丢失，见 R4-4。 |
+| R3-7 | 线程复位修复 | 对三个新实例分别注入 `Thread.start()` 的 `RuntimeError`，均不抛出到测试调用者、`_in_flight=False`。解析器对缺少状态、Linux `state UNKNOWN` 会忽略；但并未对所有坏行判不确定（R4-3）。 |
+
+**短采样**：按 1 s 真机节奏 61 拍，p50/p95/max `5.987/8.017/9.930 ms`，0 拍 ≥10 ms；成功公网请求 1 次，峰值 3 线程，结束 `MainThread`。记录启动次数：link worker **61**、route **1**、public **1**；不是累计线程泄漏，但 link 每拍启动（忽略已有 TTL）。另用 601 个单调时钟刻度由 1000 s 跑到 1600 s，健康路径只发 2 次替身请求。未重跑 10 分钟真机网络；第 3 轮真实长测属于旧版本，本轮不冒充当前结果。冷启动用一条 40 ms 载波探测替身即复现采集 **50.247 ms**；其他慢探测条件可进入 0.3 s 等待路径。
+
+### 3. 既有测试断言变更
+
+**已核验完整性**：从现有工作区 `tests/test_layout.py` 内存剥离新末尾区块后，第三轮 6,777 字节 SHA-256 精确匹配 `93c682427b683edd61419bfbae85d2963c3941f74919885bc3ce111f31274234`。`tests/test_net.py` 去掉 R3 修复新增区块和 `os`、`signal`、`textwrap`，还原单列/三栏相关两处旧断言、去掉新 `_panel_text`、将标签 loader 恢复为 HEAD 时，第三轮 48,846 字节 SHA-256 精确匹配 `a6601ab9be4fc978e6b9d39ec3ff5d3455962ea6a04839854b46c818ae980e21`。因此不是凭新代码猜旧断言；未把这些重建文本写到仓库。
+
+| 用例 | 改前 | 改后 | 判断 |
+|---|---|---|---|
+| `test_long_ipv6_is_rendered_completely` | `assert any(LONG_IPV6 in line for line in network_lines)`；另断言无 `…` | `joined = _panel_text(rendered, 'Network')`，`assert LONG_IPV6 in joined`；无 `…` 保留 | **成立**：允许同一 Network 面板内折行，但仍要求能重组全部地址；独立按边框测证实指定 fixture。原测试和新测试均未覆盖多长地址同屏。 |
+| `test_cpu_and_gpu_panels_are_not_squeezed_by_the_network_panel` | 两面板 `_panel_content(with_network, title) == _panel_content(without_network, title)` | 关闭 Network 时无标题；启用时两面板非空且无 `…`；单独搜索 CPU 的 `12.3/24.0 GiB` 与 `42%`、GPU 的 `Apple M4 Pro` 与 `4096 / 12288 MiB` | 新布局不能沿用整行相等，理由成立；**替代断言有实测漏报**：`_panel_content` 返回整个横排，GPU 名断言可读到 CPU 名。仅把 GPU 的 `Apple M4 Pro` 改成 `BROKEN MODEL` 的内存负对照，在 100×40 和 140×40 仍通过。不能用它证明各自面板无字段损失。 |
+| `test_no_network_gpu_panel_matches_the_head_baseline` | loader `git show HEAD:src/gpu_clock/layout.py`；渲染相等及长 GPU 无旧截断 | loader `git show baseline-pre-network:src/gpu_clock/layout.py`；两个既有断言完全不变 | **成立，不是自比。** 干净树中只在内存给当前 `_bottom_panels` 加 `QA INTENTIONAL GPU REGRESSION`，原用例在 90×24 报 `AssertionError: the GPU panel changed at 90x24`，`1 failed in 0.11s`，退出 1；不注入时随两棵树套件通过。若环境缺标签会 skip，本次两处均没有 skip。 |
+
+**标签自身的 `tests/test_layout.py`**：两个 `_format_time` 用例的 3 个期望值 `07:20 AM`、`07:20:09 PM`、`19:20:09` 原样；`test_snapshot_passes_glyph_boundaries_to_clock_coloring` 的 `len(calls)==1` 和 `len(calls[0])==len('10:44:34 AM')` 在 `ec972d1` 原样。它在工作区才被用户的 `test_snapshot_clock_glyphs_keep_one_color_each` 替换，后者冻结日期、检查纯字形文本及每字形一个非空颜色。这个差异在上轮就存在，不是本轮提交删断言。相对第三轮 `tests/test_layout.py` 没有改删任何既有用例／断言。另一个测试盲区：`test_the_link_state_probe_does_not_block_the_collection` 的 autouse fixture 将 `_LINK_STATE_PROBE` 换为无等待 stub，测不到本轮新增的真实冷启动等待，虽绿不能替代独立计时。
+
+### 4. AC-1～AC-24 回归
+
+| AC | 结论 | 证据 |
+|---|---|---|
+| AC-1 | 通过 | 工作区真机 100/120/140×40 均 CPU/Network/GPU 同行；长短 IP 矩阵三栏稳定、各面板无 `…`。提交树默认 CPU 崩溃单列 AC-18。 |
+| AC-2 | 通过 | 真机面板私网 IPv4 与 `ipconfig getifaddr` 一致。 |
+| AC-3 | 通过 | 本机实际 `If` 与 `route -n get default` 一致；UDP 路径不可用的换路边界见 R4-5。 |
+| AC-4 | 通过 | 真机帧及回环用例排除 `lo0`、`127.0.0.1`、`::1`。 |
+| AC-5 | 失败 | 主长地址在指定窗口可完整折行；但真实活跃 IPv6-only 口遇到探测无结果时仍误报 `IPv6 N/A`，且多长地址组合会截断 Pub6。 |
+| AC-6 | 需人工 | 稳定单出口下把面板与独立公网参考同窗对照。 |
+| AC-7 | 通过 | PTY 三端点各延迟 0.58 s 后失败，均在公网 worker；`Public N/A`，仍刷新，无 traceback。载波冷启动耗时独立记入 AC-20。 |
+| AC-8 | 通过 | 1000 s 全端点失败后空缓存（3 次）；1059 s 仍无新请求；1060 s 恢复后第 4 次取到有效 IPv4。 |
+| AC-9 | 通过 | 当轮真机 61 拍 1 次，健康 TTL 的 601 拍离线时钟验证 2 次；当前未重做真机 10 分钟。 |
+| AC-10 | 需人工 | 本轮无额外下载。 |
+| AC-11 | 需人工 | 本轮无上传。 |
+| AC-12 | 通过 | 两树单位换算、边界和缺失值用例通过。 |
+| AC-13 | 通过 | 多次 `--once` 真机 `Sent 5.9 GB / Recv 4.4 GB`，与同机 `psutil` 格式化一致。 |
+| AC-14 | 通过 | 真机首拍 Up/Down `N/A`；计数差分与回退单测通过。 |
+| AC-15 | 失败 | 已知 inactive＋IPv4 不再被当作在线；但只有 active link-local 且无默认路由时仍可显示缓存公网/正速率，某些重连不能在两拍内恢复公网。 |
+| AC-16 | 通过 | 真机 90×24 为 24 行、最宽 90，Network 整宽，核心项保留。 |
+| AC-17 | 通过 | 工作区真机 `--no-network` 不渲染 Network；两树针对标签的 GPU 字节比较通过，内存负对照确会失败。 |
+| AC-18 | 失败 | **交付提交树**默认 `--once` 在本机 `cpu_freq()` 抛 `SystemError`，不能完成渲染；加 `--no-cpu` 退出 0。工作区有未提交 CPU 兜底，默认退出 0。基线同样崩溃，非本轮 Network 引入。 |
+| AC-19 | 通过 | PTY 0.5 s 稳态 `0.454–0.524 s`，2 s 稳态 `1.939/2.005 s`，排除启动双采样。 |
+| AC-20 | 失败 | 真机短采样正常；但 40 ms 冷载波响应导致单拍实测 `50.247 ms`，不满足每拍 `<10 ms`；短采样还观察到每拍创建 link worker。 |
+| AC-21 | 通过 | 所列离线恶意端口、HTTP、外域、路径和 query 不会发第二次请求。应用层仅 GET、无请求体、固定 UA 与目标 Host。未做线级抓包；补充 `userinfo` 仍被解析为同一白名单 hostname 并进入离线 transport，可加严格拒绝，但未见实际访问域外或发送本机标识。 |
+| AC-22 | 通过 | 干净树 `187 passed`、工作区 `388 passed`；两处 Ruff 检查全绿，四个退出码均为 0。 |
+| AC-23 | 通过 | 两树既有套件全绿，`--no-cpu`／`--no-processes` 与 `H`／`Q` 无新回归。CPU 是标签就有的已知缺陷，与 AC-18 的交付检查分开。 |
+| AC-24 | 通过 | 标签、提交和工作区的 `pyproject.toml` 无 diff，未新增必需依赖。 |
+
+### 5. 剩余缺陷与人工项
+
+| ID | 严重程度 | 复现与影响 |
+|---|---|---|
+| R4-1 | 高（交付阻塞，非 Network 新回归） | 干净 `ec972d1` 默认 `.venv/bin/python -m gpu_clock --once` 抛 `SystemError: <built-in function cpu_freq> returned a result with an exception set`；用标签原 `app.py` 同样失败，工作区用户 `cpu.py` 兜底则成功。`--no-cpu` 可绕过。 |
+| R4-2 | 中 | 新探测器冷启动并模拟 40 ms `ifconfig`，采集一拍 **50.247 ms**。`net.py:574` 等首次 probe；实机 61 拍启动 link worker 61 次，因为 `ensure_started()` 未看 TTL。不能以短采样无泄漏替代每拍上限。 |
+| R4-3 | 中 | 活跃 en7 仅 `fe80::7`，探测成功时 `--once` 有值；探测返回 `None` 时完成事件仍被当作有效应答，回落地址推断后输出 `If N/A/IPv6 N/A`。输入 macOS `status: garbage` 被记 False；Linux `oops: en7: junk state UP` 被记 True；缺字段和合法 `UNKNOWN` 则没有条目。另给仅 active link-local 且无路由、预填缓存和增长计数，仍显示旧 Public 和约 100 B/s。 |
+| R4-4 | 中 | 100×40，同一 39 字符全局 IPv6 同时填入主 IPv6 和 Pub6，另加两个长 IPv6-only 副口与 `extra_interfaces=2`。主 IPv6 可重组，但 Pub6 缺尾、无完整副口、无 `+2 more`，无 `…`。120/140×40 在同样输入下也有不完整／消失的副口。`layout.py:352` 先按逻辑条目计数，未按折行后的高度预留或准确汇总。 |
+| R4-5 | 中 | 旧公网请求未完成时模拟断线再恢复，两拍内仍不能启动新请求；旧回包已被丢弃，结束后才可启动。另在 uptime 100 s 成功、102 s 重连，`_attempted_at=0` 被误当近 600 s 内已请求，`Public=None`。路由先给 `en7` 后持续 quick=None、旧口仍 UP，令权威查询可返回 en9；推进到 60 s 仍返回 en7，权威只在 t=0 调一次（`net.py:379` 早退）。 |
+| R4-6 | 低 | 用 `/bin/sleep 0.7` 替代只由 CLI 启动的慢 `route` helper（保留真实 `subprocess.run` timeout）。`--once` 退出 0 时此 PID 依然在，0.8 s 后消失。删除误杀钩子是正确方向，但 R2-6 的短残留再次出现；未观察到长期残留。 |
+| R4-7 | 低（测试门禁） | 只把 GPU 名从 `Apple M4 Pro` 改成 `BROKEN MODEL`，CPU 名不动，新的 squeeze 断言在 100×40 和 140×40 均通过，因为 `_panel_content()` 搜索跨栏。见 §3。 |
+
+人工项仅 AC-6、AC-10、AC-11：分别做稳定出口对照、另获授权后的受控下载和向自有受控接收端的上行。本轮未真正切换物理网卡、未跑真机 Linux、未做抓包；这些不推翻已有反例，也不充当通过证据。
+
+**保存验证基线**：追加前 74,492 字节 SHA-256 `9cc13ae2f331f5721b13ecb9ea6bc55cf709f35e0dd6dcfb02be681ed1ab38ea`，与 `HEAD` 中该报告相同；追加后须验证该前缀逐字节保留、其余 tracked diff 和未跟踪 glyph 文件不变。报告变为工作区 modified 是预期，未提交。
+
+## 第五轮复测
+
+**结论：不建议 Quick 验收通过。** 21 项可自动复核中，19 通过、2 失败（AC-3、AC-15）；AC-6/10/11 需人工。默认 `--once` 崩溃与 Network 栏断行已修复。以下结果针对 v1.0，按用户确认的在线资格判定，不含 v1.1 或物理出口切换。
+
+### 1. Git、自动化与渲染
+
+`git log --oneline -6`：
+
+```text
+a4e172b refactor(network): 简化链路判断,修复 R4-2~R4-5、R4-7(第五轮)
+5936474 fix(cpu): cpu_freq 异常时降级为 N/A
+b56753e docs: v1.0/v1.1 需求文档与 Network 测试报告
+ec972d1 feat(network): 新增当前 IP 与流量面板(v1.0,含 D1-D7、R2、R3 修复)
+bad703b Fix rainbow clock glyph colors
+22f759c Merge remote-tracking branch 'origin/main'
+```
+
+| 提交 | `git show --numstat`（增加 / 删除） |
+|---|---|
+| `5936474` | `src/gpu_clock/cpu.py` 5/1；`tests/test_cpu.py` 13/1 |
+| `a4e172b` | `src/gpu_clock/layout.py` 203/33；`src/gpu_clock/net.py` 56/233；`tests/test_net.py` 266/140 |
+
+- `feature/network-ip-traffic` 指向 `a4e172b`；`main` 与 `baseline-pre-network` 均指向 `bad703b`。`cpu.py` 仅包装 `psutil.cpu_freq()`，捕获 `RuntimeError` / `SystemError` / `OSError` / `psutil.Error` 后置 `None`；没有更改其他 CPU 采集、渲染或 GPU 逻辑。`net.py` 净删 **177** 行；289 是增删总数。`test_cpu.py` 13/1，不是单纯 +13。
+- 两提交未纳入 `theme.py`、`test_theme.py`、`glyph_probe.py`、`render_readme_assets.py`、`RELEASE_NOTES.md` 或 `test_layout.py` 字形部分。上述工作区文件保留原样，`tests/glyph_probe.py` 仍未跟踪。依赖无 diff。
+- 从临时 detached worktree 及原工作区各运行原 `.venv` 的 `python -m pytest -p no:cacheprovider` 和 `ruff check --no-cache src tests`；显式指定各自 `PYTHONPATH=<tree>/src`，通过 `net.__file__` 核对导入。两个临时 worktree 均已删除，没有改原分支。
+
+```text
+[干净 a4e172b，darwin / Python 3.12.13 / pytest 9.2.0]
+collected 193 items
+============================= 193 passed in 1.07s ==============================
+PYTEST_RC=0
+All checks passed!
+RUFF_RC=0
+[当前工作区]
+collected 393 items
+============================= 393 passed in 1.17s ==============================
+PYTEST_RC=0
+All checks passed!
+RUFF_RC=0
+```
+
+干净树四个默认 `--once`（不带 `--no-cpu`）均退出 0、stderr 0 字节，各 24 行。使用 `rich.cells.cell_len` 计算边框坐标（0 基，记录每个面板左右边框），不把空白分隔行当作面板行：
+
+| 终端 | 每行面板总宽 | 边框列（顶框、正文含 Load、底框一致） |
+|---|---:|---|
+| 140×40 | 140 | 0/39、40/77、78/139 |
+| 120×40 | 120 | 0/34、35/67、68/119 |
+| 100×40 | 100 | 0/29、30/57、58/99 |
+| 90×24 | 90 | 上排 0/29、30/89；Network 下排 0/89 |
+
+**CPU `Load` 没有短行或边框错位。** 同一组实采 CPU/GPU 对象、同一 theme 和 140×40 下，载入 `baseline-pre-network` 的 `layout.py` 与当前无 Network 渲染比较：两者 CPU 边框均为 0/46、GPU 为 47/139，面板区逐字节一致（比较时排除时钟）。标签版没有 `--no-network` 参数，因此直接调用它原生的无 Network 渲染。当前 CLI `--once --no-network` 另实测退出 0。四张完整帧见本节附录。
+
+### 2. 重点回归与独立反例
+
+- **AC-5 / R4-3：** `en4/en5` 实机为 UP、`status: inactive`、仅 `fe80::/10`；各次帧不显示，也不贡献 `+N more`。注入单一 `isup=True, fe80::1` 得空接口，符合本轮用户批准的在线定义（不是说真实物理链路一定 inactive）。`isup=True, fd00::1` 的 IPv6-only 实体口保留；有 IPv4 的真机 en0 仍显示链路本地 IPv6。断开的 `isup=False` 口即使有 IPv4 也排除；缺状态、虚拟默认口例外见 R5-2。
+- **AC-15 / R4-5 公网缓存：** 预填旧 IP 和增长计数，唯一 en0 显式 down 时主口、公网、上/下行均 `None`。用事件闸门让首个查询在 t=0 卡住，t=1 断开重连即启动新查询；先放行旧响应，缓存仍为 `None`、当前代际事件未触发；放行新响应后立即缓存 `203.0.113.2`。没有等待 TTL。未拨动真实网卡。
+- **R4-5 路由：** `en0 → en7 → None` 不回摆；TTL 到期仍重新调用权威 worker。反例：当权威结果后来明确变成 en9，显示仍被旧 `_last_good=en7` 固定，见 R5-1。
+- **R4-4 / R4-7：** 100/120/140×40 使用 39 字符主 IPv6、长 `Pub6` 与两个不同的长 IPv6-only 副口。主地址可从折行完整重组，无副口半截地址；若采集器预隐藏 0/2 个，面板分别准确给 `+2 more`/`+4 more`。`Sent/Recv` 成对保留；90×24 仅四个核心字段。空间不足时 `Pub6` 整行折叠，仅以独立 `…` 标识，和 FR-1.5 的文字冲突见 R5-3。独立把 GPU 名改成 `BROKEN MODEL` 后，100×30、100/120/140×40 的槽内断言均拒绝；不是横跨 CPU 栏误匹配。
+- **AC-20 / 3 分钟：** 未改 app，直接测真机 `collect_network_info()`；绝对时钟 1 秒一拍，180.517 s / 181 拍。冷拍 **2.153 ms**、P50 **3.828 ms**、P95 **5.101 ms**、最高 **5.980 ms**，≥10 ms 为 **0**。应用对公网端点请求 1 次（ipify 成功）；线程首拍/峰值/结束稳定后 **3/3/1**，FD **8/13/7**；启动公网 worker 1 次、路由 worker 31 次，每个 `route -n get default` 都在 `nvclocktop-default-interface`；主线程 0 次子进程，不等于整个模块没有子进程。另注入 40 ms route：冷拍 **1.247 ms**，子进程替身只在路由线程。开发方 1.96 ms 不作为复现值。三分钟真实采样不是十分钟真机证明。
+- **R4-6（已知限制，不单独阻挡验收）：** 替换为仅测试启动的 `/bin/sleep 0.7`，保留原 `subprocess.run` 0.2 s timeout，快速 `--once --no-cpu`（替换 GPU 初始化为 fixture）退出 0 时 helper PID 仍在、900 ms 后已消失。原速 GPU 再现中退出时 PID 已不在。独立测试套件验证无退出钩子、无关子进程存活。此为自有 route helper 的短时残留，不是恢复后台链路探测，也没证据显示长期泄漏或误杀。
+
+### 3. 删除测试的审查
+
+真正移除且没有必要保留原对象的六项：`test_the_link_state_probe_parses_the_macos_output`、`test_the_link_state_probe_parses_the_linux_output`、`test_a_pending_probe_does_not_read_as_no_interface`、`test_a_broken_ifconfig_line_does_not_hide_an_interface`、`test_an_unknown_linux_state_is_not_a_carrier`、`test_an_interface_without_a_status_is_unknown`。它们断言已删除的探测器、解析器或等待状态。另一个旧名字 `test_the_link_state_probe_does_not_block_the_collection` 改为 `test_the_collection_starts_no_helper_command`，新增冷拍计时，并保留慢 route 回归。三个 carrier/IPv4 行为测试改写为用户批准的可用地址 / `isup` 语义，不是等价改名，旧物理 carrier 对 IPv4 的强保证确实撤销。独立可用地址、离线缓存、速率、IPv6、路由、重定向和生命周期仍有测试；未找到与删除探测器无关的完整用例被移除。但默认虚拟口、缺状态、权威结果实际替换旧 quick 缓存尚无反例门禁。`BROKEN MODEL` 负对照有效。
+
+### 4. AC-1～AC-24
+
+| AC | 结论 | 证据 |
+|---|---|---|
+| AC-1 | 通过 | 干净树 100/120/140×40 及长 IPv6 fixture 均为 CPU/Network/GPU 同排方框。 |
+| AC-2 | 通过 | 逐帧 `IPv4 192.168.31.51` 同 `ipconfig getifaddr en0`。 |
+| AC-3 | 失败 | 真机 `route` 与帧均为 en0；离线边界权威切换至 en9 仍显示 en7（R5-1）。 |
+| AC-4 | 通过 | 真机只显示 en0；`test_interfaces_skip_loopback_down_and_virtual_devices` 覆盖 `lo`/`lo0` 和回环数据。 |
+| AC-5 | 通过 | 按确认的新在线定义，纯链路本地下无在线口，IPv6 降级；合格主口长 IPv6 完整折行，不截断。 |
+| AC-6 | 需人工 | 本轮不做出口轮换/对照；人工协调切换出口后对照面板和 ipify，区分缓存期。 |
+| AC-7 | 通过 | PTY 公网 worker 人为等待 5 s，期间以 0.5 s/2 s 持续刷帧，无 traceback，Q 退出 0。 |
+| AC-8 | 通过 | `test_public_ip_returns_none_when_every_endpoint_fails`、fallback/cache 用例与独立重连代际探针；真实网络未故意中断。 |
+| AC-9 | 通过 | 3 分钟真机 1 次；成功路径的伪时钟 t=0…600 一秒一拍只触发 2 次；不是 10 分钟真机抓包。 |
+| AC-10 | 需人工 | 获单独授权后，从受控源下载，验 1–2 拍 `Down > 0` 和 `/s`。 |
+| AC-11 | 需人工 | 获单独授权后向自有受控接收端传输，验 1–2 拍 `Up > 0`。 |
+| AC-12 | 通过 | `test_format_rate_matches_acceptance_values` 与边界参数用例覆盖要求的单位。 |
+| AC-13 | 通过 | 真机独立计数约 6,856,588,288 / 5,544,727,552 B；四次进程启动后的面板量级 6.4 / 5.2 GB，未清零。 |
+| AC-14 | 通过 | 四次冷启动均 `N/A`；相邻拍差分、回退无负速率用例通过。 |
+| AC-15 | 失败 | 显式 down 与代际恢复通过；缺 `stats` 或仅有虚拟默认口时仍显示旧公网和正速率，违反批准的新在线定义（R5-2）。 |
+| AC-16 | 通过 | 90×24 帧 24 行，宽度 90，Network 下排保留 If/IPv4/Up/Down，无溢出。 |
+| AC-17 | 通过 | 当前 `--once --no-network` 退出 0；冻结时钟长 GPU fixture 在 90/140 列与标签逐字节一致，140 列同 CPU/GPU 对象面板字节亦一致。 |
+| AC-18 | 通过 | 干净树 4/4 默认 `--once` 退出 0：CPU/GPU/Network 齐，CPU 频率缺值 N/A。 |
+| AC-19 | 通过 | PTY 稳态约 0.454–0.561 s / 1.980–2.029 s；排除 Live 首次额外采样和 H/Q 打断。计数由本地替身推进。 |
+| AC-20 | 通过 | 181 个真机采集样本全部低于 10 ms；结束线程 1，FD 7；另有慢 helper 离线注入（无十分钟新增实测）。 |
+| AC-21 | 通过 | 实际 TLS 前传输钩子看到 `HTTPSConnection api.ipify.org:443`、`GET / HTTP/1.1`、仅标准头和固定 UA，`body=None`；离线 allowlist/重定向/全局 opener 回归全过。没有对其他站点发请求。 |
+| AC-22 | 通过 | 干净 193/193、工作区 393/393，ruff 两处均 0。 |
+| AC-23 | 通过 | 七个既有测试文件均通过；PTY 用 `--no-cpu --no-processes`，H 显示独立 Help 及 `Show or hide this help screen.`，Q 退出 0；CPU 明确只有单独的频率异常兜底提交。 |
+| AC-24 | 通过 | `git diff baseline-pre-network a4e172b -- pyproject.toml` 和工作树对该文件无差异。 |
+
+### 5. 剩余缺陷
+
+| ID | 严重程度 | 复现与影响 |
+|---|---|---|
+| R5-1 | 中 | 在 `_DefaultInterfaceResolver.name()` 令 quick 依次为 en0、en7、None，en7 保持 UP；在 ≥5 s 的刷新后让 `route` 返回 en9，后续 quick 仍 None。实得 `_name=en9`、`_last_good=en7`、`name()=en7`；权威结果没有替换旧 quick，面板可能长期报错主接口（AC-3）。 |
+| R5-2 | 中 | 准备唯一带 IPv4 的 en0 但 `net_if_stats()` 缺该条目；另一个替身只提供 UP 带 IPv4 的默认 `utun8`。两次注入旧 `203.0.113.99` 和约一秒内 +200/+300 B；两次均被当在线并输出旧 IP 及约 200/300 B/s。`_collect_interfaces()` 放行缺状态并豁免默认虚拟口。与批准的 `isup && 非虚拟` 规则不符（AC-15）。 |
+| R5-3 | 低 | 在 140×40 注入长主全局 IPv6、长公网 IPv6、两个长 IPv6-only 副口；主 IPv6 完整，`Pub6` 被整行省略、以独立 `…` 表示。R4-4 的「不截半、计数准」已过，但若照 FR-1.5 的「具备时展示」字面，常规宽屏仍丢公网 IPv6；不重复算作要求展示一串合法主 IPv6 的 AC-5 失败。 |
+
+**本次改动仅本报告。** 追加前 92,131 字节的 SHA-256 为 `78a4f6b5fc5ef9910d41fab5304467410d54fa0f947d4dddd47058d114419cf8`；写入时立即校验此前缀不变。未修改源代码、测试或需求，未上传、下载测试文件、提交或推送。
+
+### 附录：干净树默认渲染帧
+
+命令模式：`COLUMNS=<宽> LINES=<高> PYTHONPATH=<clean>/src <原仓库>/.venv/bin/python -m gpu_clock --once`。保留所有行；去除行尾填充空格，公网 IPv4 以等宽示例地址脱敏，边框坐标来自未脱敏原始帧。
+
+**140×40 — exit 0**
+
+```text
+                             ██╗      ██████╗     ██╗      ██╗        ███████╗  ██╗       █████╗    ███╗   ███╗
+                            ███║     ██╔═████╗██╗███║     ███║     ██╗██╔════╝ ███║      ██╔══██╗   ████╗ ████║
+                            ╚██║     ██║██╔██║╚═╝╚██║     ╚██║     ╚═╝███████╗ ╚██║      ███████║   ██╔████╔██║
+                             ██║     ████╔╝██║██╗ ██║      ██║     ██╗╚════██║  ██║      ██╔══██║   ██║╚██╔╝██║
+                             ██║     ╚██████╔╝╚═╝ ██║      ██║     ╚═╝███████║  ██║      ██║  ██║   ██║ ╚═╝ ██║
+                             ╚═╝      ╚═════╝     ╚═╝      ╚═╝        ╚══════╝  ╚═╝      ╚═╝  ╚═╝   ╚═╝     ╚═╝
+
+                                                         November 27, 2026 | Friday
+                                                              Q Quit | H Help
+
+┌──────────────── CPU ─────────────────┐┌───────────── Network ──────────────┐┌─────────────────────────── GPU ────────────────────────────┐
+│ CPU    Apple M5 Pro                  ││ If     en0                         ││ Device    GPU 0  Apple M5 Pro                              │
+│ Use                   22%            ││ IPv4   192.168.31.51               ││ Cores     20 GPU cores                                     │
+│ RAM                   49.4/64.0 GiB  ││ IPv6   fe80::1c00:3dd6:7faa:4aef   ││ GPU                                 N/A                    │
+│ Load   5.81 / 5.59 / 5.27            ││ Public 203.0.113.123               ││ Unified                             50578 / 65536 MiB      │
+│ Freq   18 threads   N/A              ││ Up     N/A                         ││ Temp                                N/A                    │
+│ Temp   N/A                           ││ Down   N/A                         ││ Power                               N/A                    │
+│ Threads■ ■ ■ ■ ■ ■ ■ ■ ■ ■           ││ Sent   6.4 GB                      ││ Fan                                 N/A                    │
+│        ■ ■ ■ ■ ■ ■ ■ ■               ││ Recv   5.2 GB                      ││ Metal     Metal                                            │
+│                                      ││                                    ││                                                            │
+│                                      ││                                    ││                                                            │
+│                                      ││                                    ││                                                            │
+│                                      ││                                    ││                                                            │
+└──────────────────────────────────────┘└────────────────────────────────────┘└────────────────────────────────────────────────────────────┘
+```
+
+**120×40 — exit 0**
+
+```text
+                   ██╗      ██████╗     ██╗      ██╗        ███████╗ ██████╗    █████╗    ███╗   ███╗
+                  ███║     ██╔═████╗██╗███║     ███║     ██╗██╔════╝ ╚════██╗  ██╔══██╗   ████╗ ████║
+                  ╚██║     ██║██╔██║╚═╝╚██║     ╚██║     ╚═╝███████╗  █████╔╝  ███████║   ██╔████╔██║
+                   ██║     ████╔╝██║██╗ ██║      ██║     ██╗╚════██║ ██╔═══╝   ██╔══██║   ██║╚██╔╝██║
+                   ██║     ╚██████╔╝╚═╝ ██║      ██║     ╚═╝███████║ ███████╗  ██║  ██║   ██║ ╚═╝ ██║
+                   ╚═╝      ╚═════╝     ╚═╝      ╚═╝        ╚══════╝ ╚══════╝  ╚═╝  ╚═╝   ╚═╝     ╚═╝
+
+                                               November 27, 2026 | Friday
+                                                    Q Quit | H Help
+
+┌────────────── CPU ──────────────┐┌─────────── Network ───────────┐┌────────────────────── GPU ───────────────────────┐
+│ CPU    Apple M5 Pro             ││ If     en0                    ││ Device    GPU 0  Apple M5 Pro                    │
+│ Use              20%            ││ IPv4   192.168.31.51          ││ Cores     20 GPU cores                           │
+│ RAM              49.5/64.0 GiB  ││ IPv6   fe80::1c00:3dd6:7faa:4 ││ GPU                           N/A                │
+│ Load   5.81 / 5.59 / 5.27       ││        aef                    ││ Unified                       50678 / 65536 MiB  │
+│ Freq   18 threads   N/A         ││ Public 203.0.113.123          ││ Temp                          N/A                │
+│ Temp   N/A                      ││ Up     N/A                    ││ Power                         N/A                │
+│ Threads■ ■ ■ ■ ■ ■ ■ ■ ■ ■      ││ Down   N/A                    ││ Fan                           N/A                │
+│        ■ ■ ■ ■ ■ ■ ■ ■          ││ Sent   6.4 GB                 ││ Metal     Metal                                  │
+│                                 ││ Recv   5.2 GB                 ││                                                  │
+│                                 ││                               ││                                                  │
+│                                 ││                               ││                                                  │
+│                                 ││                               ││                                                  │
+└─────────────────────────────────┘└───────────────────────────────┘└──────────────────────────────────────────────────┘
+```
+
+**100×40 — exit 0**
+
+```text
+         ██╗      ██████╗     ██╗      ██╗        ███████╗ ██████╗    █████╗    ███╗   ███╗
+        ███║     ██╔═████╗██╗███║     ███║     ██╗██╔════╝ ╚════██╗  ██╔══██╗   ████╗ ████║
+        ╚██║     ██║██╔██║╚═╝╚██║     ╚██║     ╚═╝███████╗  █████╔╝  ███████║   ██╔████╔██║
+         ██║     ████╔╝██║██╗ ██║      ██║     ██╗╚════██║  ╚═══██╗  ██╔══██║   ██║╚██╔╝██║
+         ██║     ╚██████╔╝╚═╝ ██║      ██║     ╚═╝███████║ ██████╔╝  ██║  ██║   ██║ ╚═╝ ██║
+         ╚═╝      ╚═════╝     ╚═╝      ╚═╝        ╚══════╝ ╚═════╝   ╚═╝  ╚═╝   ╚═╝     ╚═╝
+
+                                     November 27, 2026 | Friday
+                                          Q Quit | H Help
+
+┌─────────── CPU ────────────┐┌──────── Network ─────────┐┌───────────────── GPU ──────────────────┐
+│ CPU    Apple M5 Pro        ││ If     en0               ││ Device    GPU 0  Apple M5 Pro          │
+│ Use          20%           ││ IPv4   192.168.31.51     ││ Cores     20 GPU                       │
+│ RAM          49.4/64.0 GiB ││ IPv6   fe80::1c00:3dd6:7 ││           cores                        │
+│ Load   5.81 / 5.59 / 5.27  ││        faa:4aef          ││ GPU                 N/A                │
+│ Freq   18 threads   N/A    ││ Public 203.0.113.123     ││ Unified             50540 / 65536 MiB  │
+│ Temp   N/A                 ││ Up     N/A               ││ Temp                N/A                │
+│ Threads■ ■ ■ ■ ■ ■ ■ ■ ■ ■ ││ Down   N/A               ││ Power               N/A                │
+│        ■ ■ ■ ■ ■ ■ ■ ■     ││ Sent   6.4 GB            ││ Fan                 N/A                │
+│                            ││ Recv   5.2 GB            ││ Metal     Metal                        │
+│                            ││                          ││                                        │
+│                            ││                          ││                                        │
+│                            ││                          ││                                        │
+└────────────────────────────┘└──────────────────────────┘└────────────────────────────────────────┘
+```
+
+**90×24 — exit 0**
+
+```text
+          _        ___       _       _          ____    _  _        _     __  __
+         / |      / _ \   _ / |     / |      _ | ___|  | || |      / \   |  \/  |
+         | |     | | | | (_)| |     | |     (_)|___ \  | || |_    / _ \  | |\/| |
+         | |     | |_| |  _ | |     | |      _  ___) | |__   _|  / ___ \ | |  | |
+         |_|      \___/  (_)|_|     |_|     (_)|____/     |_|   /_/   \_\|_|  |_|
+
+                                November 27, 2026 | Friday
+                                     Q Quit | H Help
+
+┌─────────── CPU ────────────┐┌────────────────────────── GPU ───────────────────────────┐
+│ CPU    Apple M5 Pro        ││ Device    GPU 0  Apple M5 Pro                            │
+│ Use              21%       ││ Cores     20 GPU cores                                   │
+│ RAM    49.3/64.0 GiB       ││ GPU                               N/A                    │
+│ Load   5.8 5.6 5.3         ││ Unified                           49.3/64.0 GiB          │
+│ Threads■ ■ ■ ■ ■ ■ ■ ■ ■ ■ ││ Metal     Metal                                          │
+│        ■ ■ ■ ■ ■ ■ ■ ■     ││                                                          │
+│                            ││                                                          │
+└────────────────────────────┘└──────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────── Network ────────────────────────────────────────┐
+│ If   en0                                                                               │
+│ IPv4 192.168.31.51                                                                     │
+│ Up   N/A                                                                               │
+│ Down N/A                                                                               │
+└────────────────────────────────────────────────────────────────────────────────────────┘
+```
