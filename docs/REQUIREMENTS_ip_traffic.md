@@ -184,7 +184,7 @@ v1.0 内容(Network 模块:FR-1、FR-2、AC-1…AC-24)保持不变,MiniMax 可�
 ## 5. 非功能需求
 
 **NFR-1 性能与资源占用**
-- 内网 IP + 流量采集每拍耗时 < 10 ms(psutil 本地调用)。
+- 内网 IP + 流量采集每拍耗时:P95 < 10 ms,且最慢一拍 < 50 ms(psutil 本地调用)。(2026-11-27 修订:原「每拍 < 10 ms」因操作系统调度偶发超阈无法保证,经用户批准改为本标准。)
 - 公网 IP 查询超时 ≤ 2 s,且不阻塞主循环(见 NFR-4)。
 - 不引入除 `psutil`/标准库外的必需运行时依赖;不得新增重量级 HTTP 客户端库(用 `urllib.request` 即可)。
 - 常驻内存增量可忽略(目标 < 5 MB)。
@@ -306,7 +306,7 @@ app.py tick
 | AC-17 | `--no-network` | `nvclocktop --no-network` 不渲染 Network 面板;CPU/GPU 行为与基线一致。 |
 | AC-18 | `--once` | `nvclocktop --once` 输出包含 Network 信息且进程退出码 0。 |
 | AC-19 | `--refresh` 跟随 | `nvclocktop --refresh 0.5` 时流量数值约每 0.5 s 变化;`--refresh 2` 时约每 2 s 变化。 |
-| AC-20 | 性能 | 默认刷新下,单拍采集 `collect_network_info()` 耗时 < 10 ms(pytest 计时或临时打点);无每拍新建未关闭的 socket/线程泄漏(跑 10 分钟后线程数稳定)。 |
+| AC-20 | 性能 | 默认刷新下,单拍采集 `collect_network_info()` 耗时 **P95 < 10 ms 且最大值 < 50 ms**(至少 600 拍实机采样;pytest 计时或临时打点);无每拍新建未关闭的 socket/线程泄漏(跑 10 分钟后线程数稳定)。(2026-11-27 修订,经用户批准;原标准为每拍 < 10 ms。) |
 | AC-21 | 隐私 | 抓包或代理确认:公网查询仅 HTTPS、仅目标 IP 端点、请求体/头不含内网 IP、主机名、MAC。 |
 | AC-22 | 测试与静态检查 | `pytest` 全绿(含新增 `tests/test_net.py`);`ruff check src tests` 无错误。 |
 | AC-23 | 回归 | 既有 `tests/test_app.py`、`test_cli.py`、`test_cpu.py`、`test_gpu.py`、`test_layout.py`、`test_theme.py`、`test_figlet.py` 全部保持通过;`--no-cpu`、`--no-processes`、`H` 帮助、`Q` 退出行为不变。 |
