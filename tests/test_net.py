@@ -477,15 +477,39 @@ def test_default_interface_falls_back_to_the_udp_route(monkeypatch):
 
 
 def test_default_interface_falls_back_to_the_first_usable_interface(monkeypatch):
+    """Without a known default route the first usable interface becomes the default.
+
+    The interfaces and the route lookup are faked: the result must not depend on
+    the interfaces of the host the test runs on.
+    """
     monkeypatch.setattr(net.platform, "system", lambda: "Linux")
     monkeypatch.setattr(net, "_default_interface_linux", lambda: None)
     monkeypatch.setattr(net, "_default_route_ipv4", lambda: None)
+    monkeypatch.setattr(net, "_default_interface", lambda: None)
+    monkeypatch.setattr(
+        net.psutil,
+        "net_if_addrs",
+        lambda: _addresses(
+            {
+                "lo": [(socket.AF_INET, "127.0.0.1")],
+                "eth0": [(socket.AF_INET, "192.168.1.23")],
+                "eth1": [(socket.AF_INET, "192.168.1.24")],
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        net.psutil,
+        "net_if_stats",
+        lambda: {
+            name: type("Stat", (), {"isup": True})() for name in ("lo", "eth0", "eth1")
+        },
+    )
 
     interfaces, _extra = net._collect_interfaces()
 
-    assert interfaces[0].name == "en0"
+    assert interfaces[0].name == "eth0"
     assert interfaces[0].is_default is True
-    assert [interface.name for interface in interfaces].count("en0") == 1
+    assert [interface.name for interface in interfaces].count("eth0") == 1
 
 
 # --- interface filtering (FR-1.2, FR-1.6, AC-4) -----------------------------

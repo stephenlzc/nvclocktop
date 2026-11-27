@@ -543,14 +543,22 @@ def test_the_layout_without_the_new_panels_is_the_v1_0_layout(fixed_clock, width
 
 
 def test_the_baseline_tag_points_to_the_v1_0_commit():
-    """The tag is the comparison point of the layout."""
-    result = subprocess.run(
-        ["git", "rev-parse", BASELINE_TAG],
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd=REPO_ROOT,
-    )
+    """The tag is the comparison point of the layout.
 
-    assert result.returncode == 0, result.stderr
+    The tag only exists in the local repository, a checkout without it (a CI
+    clone for instance) skips the test instead of failing it.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", BASELINE_TAG],
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=REPO_ROOT,
+        )
+    except OSError:
+        pytest.skip(f"git or the tag {BASELINE_TAG} is not available")
+    if result.returncode != 0:
+        pytest.skip(f"the tag {BASELINE_TAG} is not available")
+
     assert result.stdout.strip() == "a4e172b10083372fcab97e964b4ccb2b65095dd3"
