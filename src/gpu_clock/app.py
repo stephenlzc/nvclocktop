@@ -6,6 +6,7 @@ from dataclasses import replace
 import select
 import sys
 import termios
+from threading import Event, Lock, Thread
 import time
 import tty
 from typing import TextIO
@@ -19,6 +20,7 @@ from gpu_clock.disk import DiskInfo, collect_disk_info
 from gpu_clock.gpu import collect_gpu_info
 from gpu_clock.layout import build_snapshot
 from gpu_clock.net import NetworkInfo, collect_network_info, wait_for_public_ip
+from gpu_clock.network_chart import SAMPLE_INTERVAL, NetworkChart, NetworkHistory, RateSample
 from gpu_clock.syslog import LogInfo, collect_log_lines, wait_for_log_lines
 
 
@@ -61,22 +63,26 @@ def run_app(args: argparse.Namespace) -> int:
     refresh = _refresh_interval(args.refresh)
     show_help = False
     try:
-        with _terminal_cbreak(sys.stdin):
+        with _terminal_cbreak(sys.stdin), _sample_network(args) as network:
             with Live(
-                _build_live_snapshot(args, console, show_help=show_help),
+                _build_live_snapshot(args, console, show_help=show_help, network=network),
                 console=console,
-                refresh_per_second=max(1, int(1 / refresh)),
+                auto_refresh=False,
                 screen=True,
                 transient=False,
             ) as live:
+                tick_started = time.monotonic()
                 while True:
-                    tick_started = time.monotonic()
-                    live.update(_build_live_snapshot(args, console, show_help=show_help), refresh=True)
                     action = _wait_for_next_tick_or_key(sys.stdin, tick_started, refresh)
                     if action == QUIT_KEY:
                         return 0
                     if action == HELP_KEY:
                         show_help = not show_help
+                    tick_started = time.monotonic()
+                    live.update(
+                        _build_live_snapshot(args, console, show_help=show_help, network=network),
+                        refresh=True,
+                    )
     except KeyboardInterrupt:
         return 0
 
@@ -86,6 +92,52 @@ def _collect_network(args: argparse.Namespace) -> NetworkInfo | None:
     if getattr(args, "no_network", False):
         return None
     return collect_network_info()
+
+
+class _NetworkSampler:
+    """Sample even when the screen is refreshing slowly or displaying help."""
+
+    def __init__(self) -> None:
+        self._stop = Event()
+        self._lock = Lock()
+        self._history = NetworkHistory()
+        first_at = self._sample()
+        self._worker = Thread(
+            target=self._run, args=(first_at,), name="nvclocktop-network-sampler", daemon=True
+        )
+        self._worker.start()
+
+    def _sample(self) -> float:
+        timestamp = time.monotonic()
+        info = collect_network_info()
+        with self._lock:
+            self._history.append(RateSample(timestamp, info.upload_bps, info.download_bps))
+            self._latest = info
+        return timestamp
+
+    def _run(self, last_at: float) -> None:
+        while not self._stop.wait(max(0.0, last_at + SAMPLE_INTERVAL - time.monotonic())):
+            last_at = self._sample()
+
+    def snapshot(self) -> tuple[NetworkInfo, NetworkChart]:
+        with self._lock:
+            return self._latest, self._history.snapshot(time.monotonic())
+
+    def close(self) -> None:
+        self._stop.set()
+        self._worker.join()
+
+
+@contextmanager
+def _sample_network(args: argparse.Namespace):
+    if getattr(args, "no_network", False):
+        yield None
+        return
+    sampler = _NetworkSampler()
+    try:
+        yield sampler
+    finally:
+        sampler.close()
 
 
 def _collect_disk(args: argparse.Namespace) -> DiskInfo | None:
@@ -112,6 +164,7 @@ def _build_current_snapshot(
     show_help: bool = False,
     network_info: NetworkInfo | None = None,
     log_info: LogInfo | None = None,
+    network_chart: NetworkChart | None = None,
 ):
     cpu_info = None if args.no_cpu else collect_cpu_info()
     gpu_info = collect_gpu_info(include_processes=False)
@@ -127,6 +180,7 @@ def _build_current_snapshot(
         cpu_info=cpu_info,
         gpu_info=gpu_info,
         network_info=network_info,
+        network_chart=network_chart,
         disk_info=disk_info,
         log_info=log_info,
         show_help=show_help,
@@ -135,9 +189,17 @@ def _build_current_snapshot(
     )
 
 
-def _build_live_snapshot(args: argparse.Namespace, console: Console, show_help: bool = False):
+def _build_live_snapshot(
+    args: argparse.Namespace,
+    console: Console,
+    show_help: bool = False,
+    network: _NetworkSampler | None = None,
+):
+    network_info, chart = network.snapshot() if network is not None else (None, None)
     return Align.center(
-        _build_current_snapshot(args, console=console, show_help=show_help),
+        _build_current_snapshot(
+            args, console=console, show_help=show_help, network_info=network_info, network_chart=chart
+        ),
         vertical="middle",
         height=console.size.height,
         width=console.size.width,

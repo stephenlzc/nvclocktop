@@ -124,7 +124,7 @@ def _structure(rendered: str) -> list[tuple[int, list[int]]]:
     ],
 )
 def test_the_layout_does_not_move_with_the_rate_text(fixed_clock, first, second):
-    """The panel must not jump between the three columns and the own row."""
+    """The rate length must not move any panel borders."""
     first_text = format_rate(first)
     second_text = format_rate(second)
 
@@ -155,15 +155,6 @@ def test_the_core_rows_are_never_dropped(fixed_clock, width, height):
     assert "1.2 MB/s" in rendered
 
 
-def test_the_regular_layout_keeps_three_columns_at_140x40(fixed_clock):
-    rendered = _render_network(_network_info(), 140, 40)
-    panel_lines = [line for line in rendered.splitlines() if "Network" in line]
-
-    assert panel_lines, "the Network panel is missing"
-    assert "CPU" in panel_lines[0]
-    assert "GPU" in panel_lines[0]
-
-
 def test_the_rows_keep_the_order_of_the_requirements(fixed_clock):
     rendered = _render_network(_network_info(), 160, 40)
     positions = [
@@ -181,7 +172,7 @@ def test_the_sent_and_recv_pair_is_never_split(fixed_clock, width, height):
     assert ("Sent" in rendered) == ("Recv" in rendered)
 
 
-# --- R3-5/R3-6: three columns from 100 columns on, no cut off values --------
+# --- Full width Network, including long addresses --------------------------
 
 
 LONG_IPV6 = "2001:4860:abcd:1234:5678:abcd:5678:1234"
@@ -228,14 +219,16 @@ def _panel_text(rendered: str, title: str) -> str:
 
 @pytest.mark.parametrize(("width", "height"), [(100, 40), (120, 40), (140, 40)])
 @pytest.mark.parametrize("ipv6", [SHORT_IPV6, LONG_IPV6])
-def test_the_regular_layout_uses_three_columns(fixed_clock, width, height, ipv6):
-    """From 100 columns on the CPU, Network and GPU panel share the row."""
+def test_network_has_a_full_width_row_below_cpu_and_gpu(fixed_clock, width, height, ipv6):
     rendered = _render_network(_network_info_with(ipv6=ipv6), width, height)
-    panel_lines = [line for line in rendered.splitlines() if "Network" in line]
+    borders = [line for line in rendered.splitlines() if line.startswith("┌")]
+    upper = next(line for line in borders if "CPU" in line)
+    network = next(line for line in borders if "Network" in line)
 
-    assert panel_lines, "the Network panel is missing"
-    assert "CPU" in panel_lines[0]
-    assert "GPU" in panel_lines[0]
+    assert "GPU" in upper
+    assert borders.index(upper) < borders.index(network)
+    assert len(network) == width
+    assert network.count("┌") == 1
     assert "…" not in rendered
 
 

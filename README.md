@@ -10,44 +10,13 @@
   Turn any terminal into a live status screen for AI workstations, local model machines, homelab servers, and SSH sessions.
 </p>
 
-<img src="https://raw.githubusercontent.com/stephenlzc/nvclocktop/main/docs/assets/hero-macos-apple-silicon.png" alt="nvclocktop running on an Apple Silicon Mac">
+<img src="https://raw.githubusercontent.com/stephenlzc/nvclocktop/main/docs/assets/hero-macos-apple-silicon.png" alt="Apple Silicon dashboard with CPU and GPU, Disk and Log, and a full-width upload and download chart">
 
 </div>
 
 ---
 
-`nvclocktop` combines a large readable clock, CPU activity, memory usage, GPU metrics, network traffic, disk usage, and recent system logs in one colorful terminal dashboard.
-
-The screenshots use sample metrics, network addresses, and log entries.
-
-## Preset Gallery
-
-<table>
-  <tr>
-    <th><code>--font terrace --theme rainbow</code></th>
-    <th><code>--font terrace --theme cyber</code></th>
-  </tr>
-  <tr>
-    <td><img src="https://raw.githubusercontent.com/stephenlzc/nvclocktop/main/docs/assets/presets/preset-terrace-rainbow-nvidia.png" alt="terrace font with rainbow theme on NVIDIA Linux" width="420"></td>
-    <td><img src="https://raw.githubusercontent.com/stephenlzc/nvclocktop/main/docs/assets/presets/preset-terrace-cyber-nvidia.png" alt="terrace font with cyber theme on NVIDIA Linux" width="420"></td>
-  </tr>
-  <tr>
-    <th><code>--font big --theme ocean</code></th>
-    <th><code>--font standard --theme amber</code></th>
-  </tr>
-  <tr>
-    <td><img src="https://raw.githubusercontent.com/stephenlzc/nvclocktop/main/docs/assets/presets/preset-big-ocean-nvidia.png" alt="big font with ocean theme on NVIDIA Linux" width="420"></td>
-    <td><img src="https://raw.githubusercontent.com/stephenlzc/nvclocktop/main/docs/assets/presets/preset-standard-amber-nvidia.png" alt="standard font with amber theme on NVIDIA Linux" width="420"></td>
-  </tr>
-  <tr>
-    <th><code>--font slant --theme mono</code></th>
-    <th></th>
-  </tr>
-  <tr>
-    <td><img src="https://raw.githubusercontent.com/stephenlzc/nvclocktop/main/docs/assets/presets/preset-slant-mono-nvidia.png" alt="slant font with mono theme on NVIDIA Linux" width="420"></td>
-    <td></td>
-  </tr>
-</table>
+The screenshots are rendered by nvclocktop using sample metrics, addresses, and log entries.
 
 ## Installation
 
@@ -84,7 +53,7 @@ nvclocktop --no-disk
 nvclocktop --no-log
 ```
 
-`--no-disk` hides the Disk panel and the disk read and write speed as well, `--no-network` hides the Network panel and stops the public IP lookup completely.
+`--no-disk` also hides disk read and write speeds. `--no-network` stops network sampling and the public IP lookup.
 
 ## Features
 
@@ -92,7 +61,7 @@ nvclocktop --no-log
 - CPU usage, memory, load average, and per-thread activity
 - NVIDIA GPU usage, memory, temperature, power, fan, and driver info on Linux
 - Apple Silicon GPU and unified memory display on macOS
-- Network panel: the main interface, its IPv4 and IPv6 address, the public IPv4 address, the live upload and download rate, and the traffic since the last start
+- Network panel with a rolling 10-minute upload and download chart, current rates, interface addresses, and cumulative traffic
 - Disk panel: total, used, and available space of the volume that holds the home directory, with the usage rate and the disk read and write speed
 - Log panel: the last 10 system log lines, errors in red and warnings in yellow
 - Adaptive layout for wide and compact terminals
@@ -101,17 +70,19 @@ nvclocktop --no-log
 
 ## Layout
 
-The panels adapt to the size of the terminal:
+Below the clock, the dashboard has three rows when all panels fit.
 
-- A terminal of 100 columns or wider shows three columns: CPU, Network, and GPU. The Disk and Log panels sit in a second row below them, the Log panel takes twice the width of the Disk panel.
-- A narrower terminal moves the Network panel to its own full width row under the CPU and GPU panels.
-- A short terminal folds the panels: a row that does not fit is left out as a whole and a `...` marker takes its place, the secondary interfaces are counted in a `+N more` row, and the Disk and Log panels are left out when the terminal is too short for them.
+1. **CPU and GPU**
+2. **Disk and Log**
+3. **Network**, across the full width
+
+In a short terminal, the Network chart can shrink to two compact trends or just the current rates. Disk and Log appear when space permits.
 
 ## Network and privacy
 
-The Network panel shows the interface and the traffic of the machine. The rows it can show, with example values:
+Live mode samples the machine's upload and download rates once per second and keeps the last 10 minutes in memory. `--refresh` controls screen updates. The chart fills from the right after launch, and its legend shows the latest rates. `--once` prints a static snapshot with the Up and Down fields.
 
-```bash
+```text
 If     en0
 IPv4   192.168.1.23
 IPv6   2001:db8::1
@@ -123,9 +94,7 @@ Sent   12.0 GB
 Recv   104.0 GB
 ```
 
-The public IPv6 row is only there when the interface has one. The `+N more` row counts the interfaces that did not fit.
-
-What the panel does and does not do:
+Public IPv6 appears when available. The `+N more` row counts additional interfaces that could not fit.
 
 - The public IPv4 address is looked up over HTTPS, the endpoints are tried in order: `api.ipify.org`, `ifconfig.me`, `cloudflare.com/cdn-cgi/trace`. The lookup runs at most once every 10 minutes.
 - The request is a plain HTTPS GET with a fixed User-Agent (`nvclocktop/<version>`) and nothing of this machine in it: no host name, no MAC address, no local address.
@@ -156,6 +125,33 @@ nvclocktop --theme amber
 nvclocktop --theme mono
 ```
 
+### Preset Gallery
+
+<table>
+  <tr>
+    <th><code>--font terrace --theme rainbow</code></th>
+    <th><code>--font terrace --theme cyber</code></th>
+  </tr>
+  <tr>
+    <td><img src="https://raw.githubusercontent.com/stephenlzc/nvclocktop/main/docs/assets/presets/preset-terrace-rainbow-nvidia.png" alt="NVIDIA dashboard using Terrace and Rainbow" width="420"></td>
+    <td><img src="https://raw.githubusercontent.com/stephenlzc/nvclocktop/main/docs/assets/presets/preset-terrace-cyber-nvidia.png" alt="NVIDIA dashboard using Terrace and Cyber" width="420"></td>
+  </tr>
+  <tr>
+    <th><code>--font big --theme ocean</code></th>
+    <th><code>--font standard --theme amber</code></th>
+  </tr>
+  <tr>
+    <td><img src="https://raw.githubusercontent.com/stephenlzc/nvclocktop/main/docs/assets/presets/preset-big-ocean-nvidia.png" alt="NVIDIA dashboard using Big and Ocean" width="420"></td>
+    <td><img src="https://raw.githubusercontent.com/stephenlzc/nvclocktop/main/docs/assets/presets/preset-standard-amber-nvidia.png" alt="NVIDIA dashboard using Standard and Amber" width="420"></td>
+  </tr>
+  <tr>
+    <th colspan="2"><code>--font slant --theme mono</code></th>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><img src="https://raw.githubusercontent.com/stephenlzc/nvclocktop/main/docs/assets/presets/preset-slant-mono-nvidia.png" alt="NVIDIA dashboard using Slant and Mono" width="420"></td>
+  </tr>
+</table>
+
 ## Platform Support
 
 Currently supported:
@@ -170,9 +166,9 @@ Panel support:
 
 | Panel | macOS | Linux |
 | --- | --- | --- |
-| Network | Verified on a real machine | Implemented, not yet verified on a real machine |
-| Disk | Verified on a real machine | Implemented, not yet verified on a real machine |
-| Log | `log show`, verified on a real machine | `journalctl` or `/var/log/syslog`, implemented but not yet verified on a real machine |
+| Network | Interface addresses and system traffic counters | Interface addresses and system traffic counters |
+| Disk | Home volume capacity and system I/O counters | Home volume capacity and system I/O counters |
+| Log | `log show` | `journalctl` or `/var/log/syslog` |
 
 Not currently supported:
 
@@ -206,6 +202,8 @@ python3 -m venv .venv
 pip install -e ".[dev]"
 pytest
 ```
+
+With Chrome or Chromium installed, regenerate the README screenshots with `python scripts/render_readme_assets.py`.
 
 ## License
 

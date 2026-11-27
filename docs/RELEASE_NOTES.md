@@ -1,5 +1,11 @@
 # Release Notes
 
+## v1.2.0
+
+- Arranged the dashboard in three rows with CPU / GPU, Disk / Log, and a full-width Network panel.
+- Added a rolling 10-minute upload and download chart. Live mode samples network rates once per second, independently of the display refresh interval.
+- Updated the README with new dashboard screenshots for macOS and NVIDIA Linux.
+
 ## v1.0.1
 
 Documentation-only patch release.

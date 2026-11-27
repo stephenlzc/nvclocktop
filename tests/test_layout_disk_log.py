@@ -5,9 +5,6 @@ from __future__ import annotations
 from argparse import Namespace
 from datetime import datetime
 import io
-import pathlib
-import subprocess
-import types
 
 import pytest
 from rich.align import Align
@@ -19,14 +16,10 @@ from gpu_clock.disk import DiskInfo
 from gpu_clock.figlet import render_time_cells
 from gpu_clock.gpu import GpuInfo, GpuSummary
 from gpu_clock.net import InterfaceInfo, NetworkInfo
+from gpu_clock.network_chart import NetworkChart, RateSample
 from gpu_clock.syslog import LEVEL_ERROR, LEVEL_INFO, LogInfo, LogLine
 from gpu_clock.theme import clock_text
 
-
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
-
-#: The tag with the layout of v1.0, the layout must not change without it.
-BASELINE_TAG = "baseline-v1.0"
 
 LONG_LOG_LINE = "x" * 300
 
@@ -82,10 +75,10 @@ def _render(
     height: int,
     disk_info: DiskInfo | None = None,
     log_info: LogInfo | None = None,
-    module=layout,
-    v1_0: bool = False,
+    network_chart: NetworkChart | None = None,
+    gpu_count: int = 1,
 ) -> str:
-    """Render a snapshot with the given layout module."""
+    """Render a snapshot with the given panel data."""
     args = Namespace(clock="12h", show_seconds=True, font="terrace", theme="rainbow")
     cpu_info = CpuInfo(
         "Apple M4 Pro", 42.0, [10.0] * 12, 12.3, 24.0, (1.2, 1.5, 1.6), 14, 4.4, 45.0
@@ -108,26 +101,12 @@ def _render(
                 14,
                 "Unified",
             )
-        ],
+        ] * gpu_count,
         [],
     )
     console = Console(width=width, height=height, file=io.StringIO())
-    if v1_0:
-        # The layout of v1.0 does not know the Disk and the Log panel.
-        console.print(
-            module.build_snapshot(
-                args,
-                cpu_info,
-                gpu_info,
-                False,
-                width,
-                height,
-                _network_info(),
-            )
-        )
-        return console.file.getvalue()
     console.print(
-        module.build_snapshot(
+        layout.build_snapshot(
             args,
             cpu_info,
             gpu_info,
@@ -137,6 +116,7 @@ def _render(
             _network_info(),
             disk_info,
             log_info,
+            network_chart=network_chart,
         )
     )
     return console.file.getvalue()
@@ -218,15 +198,25 @@ def test_the_disk_and_log_panels_can_be_switched_off(fixed_clock):
 
 
 @pytest.mark.parametrize(("width", "height"), [(100, 40), (120, 40), (140, 40)])
-def test_the_three_columns_stay_next_to_each_other(fixed_clock, width, height):
-    """AC-1: the CPU, the Network and the GPU panel keep their row."""
-    rendered = _render(width, height, disk_info=_disk_info(), log_info=_log_info())
-    panel_lines = [line for line in rendered.splitlines() if "Network" in line]
+def test_live_layout_includes_three_rows_and_the_chart(fixed_clock, width, height):
+    chart = NetworkChart(10.0, (RateSample(10.0, 4.0, 8.0),), 8.0)
+    rendered = _render(width, height, _disk_info(), _log_info(), chart)
+    upper, middle, bottom = [line for line in rendered.splitlines() if line.startswith("┌")]
+    assert "CPU" in upper and "GPU" in upper
+    assert "Disk" in middle and "Log" in middle
+    assert "Network" in bottom and len(bottom) == width
+    assert "−10 min" in rendered and "Now" in rendered
+    assert "Up 1.2 MB/s" in rendered and "Down 5.6 MB/s" in rendered
+    assert len(rendered.splitlines()) <= height
 
-    assert panel_lines, "the Network panel is missing"
-    assert "CPU" in panel_lines[0]
-    assert "GPU" in panel_lines[0]
-    assert "…" not in rendered
+
+def test_tall_layout_keeps_metrics_for_both_gpus(fixed_clock):
+    rendered = _render(120, 80, _disk_info(), _log_info(), gpu_count=2)
+    gpu = "\n".join(_panel_lines(rendered, "GPU"))
+    assert "GPU 0" in gpu and "GPU 1" in gpu
+    assert gpu.count("4096 / 12288 MiB") == 2
+    assert gpu.count("45 C") == 2
+    assert gpu.count("1.0") == 2
 
 
 def test_a_short_terminal_keeps_the_core_rows(fixed_clock):
@@ -497,68 +487,10 @@ def test_the_disk_rows_of_a_missing_value_are_dim():
     assert all(style == "dim" for _label, _value, style in rows)
 
 
-# --- the comparison with v1.0 ------------------------------------------------
-
-
-def _baseline_layout_module():
-    """Load the layout module of the v1.0 tag."""
-    try:
-        source = subprocess.run(
-            ["git", "show", f"{BASELINE_TAG}:src/gpu_clock/layout.py"],
-            capture_output=True,
-            text=True,
-            check=True,
-            cwd=REPO_ROOT,
-        ).stdout
-    except (OSError, subprocess.CalledProcessError):
-        return None
-    module = types.ModuleType("baseline_layout")
-    exec(compile(source, "baseline_layout.py", "exec"), module.__dict__)
-    return module
-
-
 @pytest.mark.parametrize(("width", "height"), [(140, 40), (120, 40), (100, 40), (90, 24)])
-def test_the_layout_without_the_new_panels_is_the_v1_0_layout(fixed_clock, width, height):
-    """--no-disk --no-log must render exactly like v1.0 (the tag a4e172b).
-
-    The comparison is against the tag, not against HEAD: the tag keeps the
-    layout of v1.0.
-    """
-    baseline = _baseline_layout_module()
-    if baseline is None:
-        pytest.skip(f"git or the tag {BASELINE_TAG} is not available")
-
-    class _FixedDatetime:
-        @staticmethod
-        def now():
-            return datetime(2026, 5, 14, 19, 20, 9)
-
-    monkeypatch_target = baseline
-    monkeypatch_target.datetime = _FixedDatetime
-
-    current = _render(width, height)
-    old = _render(width, height, module=baseline, v1_0=True)
-
-    assert current == old, f"the layout changed at {width}x{height}"
-
-
-def test_the_baseline_tag_points_to_the_v1_0_commit():
-    """The tag is the comparison point of the layout.
-
-    The tag only exists in the local repository, a checkout without it (a CI
-    clone for instance) skips the test instead of failing it.
-    """
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", BASELINE_TAG],
-            capture_output=True,
-            text=True,
-            check=False,
-            cwd=REPO_ROOT,
-        )
-    except OSError:
-        pytest.skip(f"git or the tag {BASELINE_TAG} is not available")
-    if result.returncode != 0:
-        pytest.skip(f"the tag {BASELINE_TAG} is not available")
-
-    assert result.stdout.strip() == "a4e172b10083372fcab97e964b4ccb2b65095dd3"
+def test_disabling_disk_and_log_keeps_network_below_cpu_and_gpu(fixed_clock, width, height):
+    rendered = _render(width, height)
+    upper, bottom = [line for line in rendered.splitlines() if line.startswith("┌")]
+    assert "CPU" in upper and "GPU" in upper
+    assert "Network" in bottom and len(bottom) == width
+    assert len(rendered.splitlines()) <= height

@@ -1179,8 +1179,7 @@ def test_long_ipv6_is_rendered_completely(width, height):
     rendered = _snapshot_text(_long_ipv6_network_info(), width, height)
     network_lines = _panel_lines(rendered, "Network")
 
-    # R3-5: the Network panel shares the row with the CPU and the GPU panel,
-    # the address folds inside the panel instead of being cut off.
+    # A full width Network panel still displays the complete address.
     joined = _panel_text(rendered, "Network")
     assert LONG_IPV6 in joined
     assert not any("…" in line for line in network_lines)
@@ -1212,9 +1211,7 @@ def test_cpu_and_gpu_panels_are_not_squeezed_by_the_network_panel(width, height)
 
     assert "Network" not in without_network
 
-    # R3-5/R4-7: the three panels share the row from 100 columns on, the CPU
-    # and the GPU panel give their room to the values instead of cutting them
-    # off.
+    # A separate Network row leaves CPU and GPU metric values readable.
     _assert_panels_keep_their_values(with_network)
 
 

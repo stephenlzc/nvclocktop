@@ -2,28 +2,36 @@ from __future__ import annotations
 
 import argparse
 from io import StringIO
+from math import ceil, exp, sin
 from pathlib import Path
+import re
+from shutil import which
+import subprocess
+from tempfile import TemporaryDirectory
+from xml.etree import ElementTree
 
-import cairosvg
-from PIL import Image, ImageChops
-from rich.console import Console
-from rich.console import Group
-from rich.text import Text
+from rich.console import Console, RenderableType
 
+from gpu_clock.app import _build_current_snapshot
 from gpu_clock.cpu import CpuInfo
-from gpu_clock.cpu import collect_cpu_info
-from gpu_clock.figlet import FONT_PRESETS
-from gpu_clock.figlet import render_time
+from gpu_clock.disk import DiskInfo
 from gpu_clock.gpu import GpuInfo, GpuSummary
-from gpu_clock.gpu import collect_gpu_info
 from gpu_clock.layout import build_snapshot
-from gpu_clock.theme import THEME_PRESETS, clock_text
+from gpu_clock.net import InterfaceInfo, NetworkInfo
+from gpu_clock.network_chart import HISTORY_SECONDS, NetworkHistory, RateSample
+from gpu_clock.syslog import LogInfo, LogLine
 
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSET_DIR = ROOT / "docs" / "assets"
-PRESET_DIR = ASSET_DIR / "presets"
-PRESET_IMAGE_SIZE = (1400, 470)
+PRESETS = (
+    ("terrace", "rainbow"),
+    ("terrace", "cyber"),
+    ("big", "ocean"),
+    ("standard", "amber"),
+    ("slant", "mono"),
+)
+MAC_CHROME = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 
 
 def main() -> None:
@@ -33,134 +41,148 @@ def main() -> None:
         type=Path,
         help="Render one PNG from live system metrics instead of regenerating README assets.",
     )
+    parser.add_argument("--chrome", help="Path to the Chrome or Chromium executable.")
     args = parser.parse_args()
+    chrome = args.chrome or which("google-chrome") or which("chromium")
+    if chrome is None and MAC_CHROME.is_file():
+        chrome = str(MAC_CHROME)
+    if chrome is None:
+        parser.error("Chrome or Chromium is required to capture the rendered terminal.")
+
     if args.live_output:
-        _render_live(args.live_output)
+        _render_live(args.live_output, chrome)
         return
 
-    PRESET_DIR.mkdir(parents=True, exist_ok=True)
-    _render("hero-linux-nvidia", font="terrace", theme="rainbow", width=151, height=32)
-    _render("macos-apple-silicon", font="terrace", theme="cyber", width=151, height=32, apple=True)
-    _render("compact-layout", font="standard", theme="mono", width=87, height=24, apple=True)
-
-    for font in FONT_PRESETS:
-        _render_preset(f"presets/font-{font}", font=font, theme="rainbow")
-
-    for theme in THEME_PRESETS:
-        _render_preset(f"presets/theme-{theme}", font="terrace", theme=theme)
+    _render("hero-macos-apple-silicon", chrome, font="terrace", theme="cyber", apple=True)
+    for font, theme in PRESETS:
+        _render(f"presets/preset-{font}-{theme}-nvidia", chrome, font=font, theme=theme)
 
 
-def _render_live(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _render_snapshot(
-        path,
-        args=argparse.Namespace(
-            clock="12h",
-            font="terrace",
-            no_cpu=False,
-            no_processes=True,
-            once=True,
-            refresh=1.0,
-            show_seconds=True,
-            theme="rainbow",
-        ),
-        cpu_info=collect_cpu_info(),
-        gpu_info=collect_gpu_info(include_processes=False),
-        width=151,
-        height=32,
-        title="nvclocktop live",
-    )
+def _render_live(path: Path, chrome: str) -> None:
+    console = _console()
+    snapshot = _build_current_snapshot(_args("terrace", "rainbow", once=True), console)
+    _save(path, chrome, console, snapshot, title="nvclocktop live")
 
 
 def _render(
     name: str,
+    chrome: str,
     *,
     font: str,
     theme: str,
-    width: int,
-    height: int,
     apple: bool = False,
 ) -> None:
-    args = argparse.Namespace(
+    console = _console()
+    snapshot = _example_snapshot(console, font, theme, apple)
+    _save(ASSET_DIR / f"{name}.png", chrome, console, snapshot, title="nvclocktop")
+
+
+def _args(font: str, theme: str, *, once: bool) -> argparse.Namespace:
+    return argparse.Namespace(
         clock="12h",
         font=font,
         no_cpu=False,
         no_processes=True,
-        once=True,
+        once=once,
         refresh=1.0,
         show_seconds=True,
         theme=theme,
     )
-    _render_snapshot(
-        png_path=ASSET_DIR / f"{name}.png",
-        args=args,
+
+
+def _console() -> Console:
+    return Console(
+        record=True,
+        file=StringIO(),
+        width=120,
+        height=44,
+        force_terminal=True,
+        color_system="truecolor",
+    )
+
+
+def _example_snapshot(console: Console, font: str, theme: str, apple: bool) -> RenderableType:
+    history = NetworkHistory()
+    for second in range(HISTORY_SECONDS):
+        upload, download = _example_rates(second)
+        history.append(RateSample(second, upload, download))
+    interface = "en0" if apple else "eth0"
+    return build_snapshot(
+        args=_args(font, theme, once=False),
         cpu_info=_cpu_info(apple),
         gpu_info=_gpu_info(apple),
-        width=width,
-        height=height,
-        title=f"nvclocktop {name}",
+        terminal_width=console.width,
+        terminal_height=console.height,
+        network_chart=history.snapshot(HISTORY_SECONDS - 1),
+        network_info=NetworkInfo(
+            interfaces=(InterfaceInfo(interface, "192.0.2.23", "2001:db8::23", True),),
+            default_interface=interface,
+            public_ipv4="203.0.113.7",
+            upload_bps=upload,
+            download_bps=download,
+            bytes_sent=12 * 1024**3,
+            bytes_recv=104 * 1024**3,
+        ),
+        disk_info=DiskInfo(
+            available=True,
+            error=None,
+            total=512 * 1024**3,
+            used=226 * 1024**3,
+            free=286 * 1024**3,
+            use_percent=44,
+            read_bps=8.2 * 1024**2,
+            write_bps=1.4 * 1024**2,
+        ),
+        log_info=LogInfo(
+            available=True,
+            error=None,
+            lines=(
+                LogLine("19:43:12  System health check passed", "info"),
+                LogLine("19:47:05  Backup destination slow to respond", "warning"),
+                LogLine("19:51:26  Package index refreshed", "info"),
+                LogLine("19:54:08  Network link is up", "info"),
+                LogLine("19:58:13  Backup completed successfully", "info"),
+            ),
+        ),
     )
 
 
-def _render_snapshot(
-    png_path: Path,
-    *,
-    args: argparse.Namespace,
-    cpu_info: CpuInfo,
-    gpu_info: GpuInfo,
-    width: int,
-    height: int,
-    title: str,
+def _example_rates(second: int) -> tuple[float, float]:
+    upload = 0.9 + 0.55 * sin(second / 18) + 4.2 * exp(-((second - 404) / 34) ** 2)
+    download = 4.1 + 0.7 * sin(second / 20) + 7.5 * exp(-((second - 150) / 44) ** 2)
+    download += 8.3 * exp(-((second - 522) / 43) ** 2)
+    return upload * 1024**2, download * 1024**2
+
+
+def _save(
+    path: Path, chrome: str, console: Console, snapshot: RenderableType, *, title: str
 ) -> None:
-    console = Console(
-        record=True,
-        file=StringIO(),
-        width=width,
-        height=height,
-        force_terminal=True,
-        color_system="truecolor",
-    )
-    console.print(
-        build_snapshot(
-            args=args,
-            cpu_info=cpu_info,
-            gpu_info=gpu_info,
-            terminal_width=width,
-            terminal_height=height,
+    console.print(snapshot)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    svg = console.export_svg(title=title)
+    svg = re.sub(r"@font-face\s*\{[^}]+\}", "", svg)
+    svg = svg.replace("Fira Code, monospace", 'Menlo, "DejaVu Sans Mono", monospace')
+    _, _, width, height = map(float, ElementTree.fromstring(svg).attrib["viewBox"].split())
+    with TemporaryDirectory(prefix="nvclocktop-shot-") as directory:
+        scratch = Path(directory)
+        source = scratch / "terminal.svg"
+        source.write_text(svg)
+        subprocess.run(
+            [
+                chrome,
+                "--headless",
+                "--disable-gpu",
+                "--no-first-run",
+                "--hide-scrollbars",
+                f"--user-data-dir={scratch / 'chrome'}",
+                f"--window-size={ceil(width)},{ceil(height)}",
+                f"--screenshot={path.resolve()}",
+                source.as_uri(),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=20,
         )
-    )
-    svg_path = png_path.with_suffix(".svg")
-    svg_path.parent.mkdir(parents=True, exist_ok=True)
-    svg_path.write_text(console.export_svg(title=title), encoding="utf-8")
-    cairosvg.svg2png(url=str(svg_path), write_to=str(png_path), output_width=1600)
-    _crop_vertical_white_margin(png_path)
-    svg_path.unlink(missing_ok=True)
-
-
-def _render_preset(name: str, *, font: str, theme: str) -> None:
-    console = Console(
-        record=True,
-        file=StringIO(),
-        width=104,
-        height=16,
-        force_terminal=True,
-        color_system="truecolor",
-    )
-    art = render_time("12:56:23 AM", font=font)
-    console.print(
-        Group(
-            Text(f"--font {font}  --theme {theme}", justify="center", style="bold"),
-            Text(""),
-            clock_text(art, theme),
-        )
-    )
-    svg_path = ASSET_DIR / f"{name}.svg"
-    png_path = ASSET_DIR / f"{name}.png"
-    svg_path.parent.mkdir(parents=True, exist_ok=True)
-    svg_path.write_text(console.export_svg(title=f"nvclocktop {name}"), encoding="utf-8")
-    cairosvg.svg2png(url=str(svg_path), write_to=str(png_path), output_width=PRESET_IMAGE_SIZE[0])
-    _crop_to_fixed_canvas(png_path, PRESET_IMAGE_SIZE)
-    svg_path.unlink(missing_ok=True)
 
 
 def _cpu_info(apple: bool) -> CpuInfo:
@@ -206,44 +228,6 @@ def _gpu_info(apple: bool) -> GpuInfo:
             driver_version="550.107.02",
         )
     return GpuInfo(available=True, error=None, gpus=[gpu], processes=[])
-
-
-def _crop_vertical_white_margin(path: Path) -> None:
-    image = Image.open(path).convert("RGBA")
-    background = Image.new("RGBA", image.size, (255, 255, 255, 255))
-    diff = ImageChops.difference(image, background).convert("L")
-    bbox = diff.point(lambda value: 255 if value > 8 else 0).getbbox()
-    if bbox is None:
-        return
-    padding = 10
-    top = max(bbox[1] - padding, 0)
-    bottom = min(bbox[3] + padding, image.height)
-    image.crop((0, top, image.width, bottom)).save(path)
-
-
-def _crop_to_fixed_canvas(path: Path, size: tuple[int, int]) -> None:
-    image = Image.open(path).convert("RGBA")
-    cropped = _cropped_white_margin(image, padding=8)
-    canvas = Image.new("RGBA", size, (38, 38, 38, 255))
-    if cropped.width > size[0] or cropped.height > size[1]:
-        cropped.thumbnail((size[0], size[1]), Image.Resampling.LANCZOS)
-    left = (size[0] - cropped.width) // 2
-    top = (size[1] - cropped.height) // 2
-    canvas.alpha_composite(cropped, (left, top))
-    canvas.save(path)
-
-
-def _cropped_white_margin(image: Image.Image, padding: int) -> Image.Image:
-    background = Image.new("RGBA", image.size, (255, 255, 255, 255))
-    diff = ImageChops.difference(image, background).convert("L")
-    bbox = diff.point(lambda value: 255 if value > 8 else 0).getbbox()
-    if bbox is None:
-        return image
-    left = max(bbox[0] - padding, 0)
-    top = max(bbox[1] - padding, 0)
-    right = min(bbox[2] + padding, image.width)
-    bottom = min(bbox[3] + padding, image.height)
-    return image.crop((left, top, right, bottom))
 
 
 if __name__ == "__main__":

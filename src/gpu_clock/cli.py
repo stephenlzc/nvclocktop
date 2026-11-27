@@ -12,7 +12,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="nvclocktop",
         description="Fullscreen terminal clock and GPU dashboard.",
     )
-    parser.add_argument("--refresh", type=float, default=1.0, help="Refresh interval in seconds.")
+    parser.add_argument("--refresh", type=float, default=1.0, help="Screen refresh interval in seconds.")
     parser.add_argument(
         "--font",
         choices=FONT_PRESETS,

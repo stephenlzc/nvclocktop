@@ -15,6 +15,7 @@ from gpu_clock.disk import DiskInfo
 from gpu_clock.figlet import render_time_cells
 from gpu_clock.gpu import GpuInfo
 from gpu_clock.net import NetworkInfo, format_bytes, format_rate
+from gpu_clock.network_chart import NetworkChart, render_chart, render_trends
 from gpu_clock.syslog import MAX_LOG_LINE_LENGTH, LEVEL_STYLES, LogInfo, truncate_log_line
 from gpu_clock.theme import clock_text
 
@@ -26,10 +27,6 @@ COMPACT_PANEL_HEIGHT = 9
 #: the measurement is given to the call, the console itself is not used for
 #: the output (D1).
 _MEASURE_CONSOLE = Console(width=120)
-
-#: Vertical space taken by the header and the CPU/GPU row, used to size the
-#: stacked Network panel in compact mode.
-COMPACT_STACKED_ROW_HEIGHT = 18
 
 #: Rows of the Network panel in display order (FR-1, FR-2).
 NETWORK_ROWS = ("If", "IPv4", "IPv6", "Public", "Up", "Down", "Sent", "Recv", "Pub6")
@@ -89,20 +86,6 @@ NETWORK_RATE_VALUE_WIDTH = 12
 #: Reserved width of the counter rows, the same reason as the rate rows.
 NETWORK_COUNTER_VALUE_WIDTH = 11
 
-#: Minimum terminal width of the regular layout with three columns (R3-5).
-NETWORK_MIN_WIDTH = 100
-
-#: Minimum width of the Network panel inside the three column row (R3-5).
-#: The values fold inside the panel, the width does not depend on the length
-#: of the addresses, so the panels never move when an address changes.
-NETWORK_COLUMN_MIN_WIDTH = 28
-
-#: Minimum width of the CPU panel inside the three column row (R3-5).
-CPU_COLUMN_MIN_WIDTH = 30
-
-#: Minimum width of the GPU panel inside the three column row (R3-5).
-GPU_COLUMN_MIN_WIDTH = 40
-
 #: Below this width the GPU panel gives the device name its own row.
 GPU_TITLE_MIN_WIDTH = 58
 
@@ -117,6 +100,7 @@ def build_snapshot(
     network_info: NetworkInfo | None = None,
     disk_info: DiskInfo | None = None,
     log_info: LogInfo | None = None,
+    network_chart: NetworkChart | None = None,
 ) -> Group:
     if isinstance(show_help, NetworkInfo):
         # Tolerate the network info being passed in the show_help position.
@@ -145,94 +129,41 @@ def build_snapshot(
     # writes a newline behind every row), the budget has to count it (D1).
     header_height = _header_height(clock_render, header_width)
 
-    if network_info is None:
-        bottom = _bottom_panels(cpu_info, gpu_info, compact, terminal_width)
-        row = _disk_log_row(
-            disk_info,
-            log_info,
-            terminal_width,
-            compact,
-            _free_height(terminal_height, header_height + _panel_height(compact)),
-        )
-        if row is None:
-            # Without the Disk and the Log panel the layout is the one of
-            # v1.0, byte for byte.
-            return Group(header, Text(""), bottom)
-        return Group(header, Text(""), bottom, row)
-
-    stacked = _network_is_stacked(
-        compact, terminal_height, terminal_width, network_info, cpu_info is not None
+    upper_height = _panel_height(compact)
+    if network_info is not None and terminal_height is not None:
+        if not compact:
+            upper_height = 9 if terminal_height <= 30 else 11
+        upper_height += 9 * max(0, len(gpu_info.gpus) - 1)
+        upper_height = min(upper_height, max(4, terminal_height - header_height - 3))
+    parts = [
+        header,
+        Text(""),
+        _bottom_panels(
+            cpu_info, gpu_info, compact, terminal_width, upper_height,
+            fit_metrics=network_info is not None,
+        ),
+    ]
+    available = (
+        2 * PANEL_HEIGHT
+        if terminal_height is None
+        else _free_height(terminal_height, header_height + upper_height)
     )
-    if stacked:
-        bottom = _bottom_panels(cpu_info, gpu_info, compact, terminal_width)
-        network_height = _stacked_network_height(terminal_height, compact)
-        row = _disk_log_row(
-            disk_info,
-            log_info,
-            terminal_width,
-            compact,
-            _free_height(
-                terminal_height,
-                header_height + _panel_height(compact) + network_height,
-            ),
-        )
-        parts = [
-            header,
-            Text(""),
-            bottom,
+    network_reserve = 0
+    if network_info is not None:
+        target = 14 if network_chart is not None else 6
+        network_reserve = min(target, max(6, available - DISK_COMPACT_MIN_HEIGHT))
+    disk_log = _disk_log_row(disk_info, log_info, terminal_width, compact, available - network_reserve)
+    if disk_log is not None:
+        parts.append(disk_log)
+        available -= min(_panel_height(compact), available - network_reserve)
+    if network_info is not None and available >= 3:
+        limit = 18 if network_chart is not None else _panel_height(compact)
+        parts.append(
             _network_panel(
-                network_info,
-                compact,
-                height=network_height,
-                width=terminal_width,
-            ),
-        ]
-        if row is not None:
-            parts.append(row)
-        return Group(*parts)
-
-    widths = _network_column_widths(terminal_width, compact, cpu_info is not None, network_info)
-    bottom = Table.grid(expand=True)
-    if widths is None:
-        if cpu_info is not None:
-            bottom.add_column(ratio=1)
-        bottom.add_column(ratio=1)
-        bottom.add_column(ratio=2)
-    else:
-        for width in widths:
-            bottom.add_column(width=width)
-
-    row = []
-    if cpu_info is not None:
-        row.append(_cpu_panel(cpu_info, compact, width=widths[0] if widths else None))
-    row.append(
-        _network_panel(
-            network_info,
-            compact,
-            width=widths[len(widths) - 2] if widths else None,
+                network_info, compact, min(limit, available), terminal_width, network_chart
+            )
         )
-    )
-    row.append(
-        _gpu_panel(
-            gpu_info,
-            compact,
-            terminal_width,
-            bar_width=_gpu_bar_width_for(widths),
-            width=widths[-1] if widths else None,
-        )
-    )
-    bottom.add_row(*row)
-
-    disk_log = _disk_log_row(
-        disk_info,
-        log_info,
-        terminal_width,
-        compact,
-        _free_height(terminal_height, header_height + _panel_height(compact)),
-    )
-    if disk_log is None:
-        return Group(header, Text(""), bottom)
-    return Group(header, Text(""), bottom, disk_log)
+    return Group(*parts)
 
 
 def _bottom_panels(
@@ -240,61 +171,30 @@ def _bottom_panels(
     gpu_info: GpuInfo,
     compact: bool,
     terminal_width: int | None,
+    height: int,
+    *,
+    fit_metrics: bool,
 ) -> Table:
-    """The unchanged CPU/GPU row, kept identical to the panel baseline."""
+    """The CPU and GPU share the first monitoring row."""
     bottom = Table.grid(expand=True)
+    cpu_width = None
+    gpu_width = terminal_width if fit_metrics else None
     if cpu_info is not None:
-        bottom.add_column(ratio=1)
-    bottom.add_column(ratio=2)
+        if gpu_width is not None:
+            cpu_width = gpu_width // 3
+            gpu_width -= cpu_width
+        bottom.add_column(ratio=1, width=cpu_width)
+    bottom.add_column(ratio=2, width=gpu_width)
 
     row = []
     if cpu_info is not None:
-        row.append(_cpu_panel(cpu_info, compact))
-    row.append(_gpu_panel(gpu_info, compact, terminal_width))
+        row.append(_cpu_panel(cpu_info, compact, cpu_width, height=height))
+    bar_width = None
+    if gpu_width is not None:
+        bar_width = max(4, min(_gpu_bar_width(terminal_width, compact), gpu_width - 36))
+    row.append(_gpu_panel(gpu_info, compact, terminal_width, bar_width, gpu_width, height=height))
     bottom.add_row(*row)
     return bottom
-
-
-def _network_column_widths(
-    terminal_width: int | None,
-    compact: bool,
-    has_cpu: bool,
-    network_info: NetworkInfo,
-) -> list[int] | None:
-    """Column widths of the bottom row when the Network panel joins the CPU/GPU row.
-
-    The panels keep a minimum width so their values stay readable, the rest of
-    the terminal is shared out with the 1 : 1 : 2 ratio of the requirements.
-    The minimums are fixed values, they do not depend on the current addresses
-    (R3-5).
-    """
-    if terminal_width is None:
-        return None
-
-    minimums: list[int] = []
-    ratios: list[int] = []
-    if has_cpu:
-        minimums.append(29 if compact else CPU_COLUMN_MIN_WIDTH)
-        ratios.append(1)
-    minimums.append(NETWORK_COLUMN_MIN_WIDTH)
-    ratios.append(1)
-    minimums.append(GPU_COLUMN_MIN_WIDTH)
-    ratios.append(2)
-
-    total_minimum = sum(minimums)
-    if terminal_width >= total_minimum:
-        extra = terminal_width - total_minimum
-        total_ratio = sum(ratios)
-        widths = [
-            minimum + extra * ratio / total_ratio
-            for minimum, ratio in zip(minimums, ratios)
-        ]
-    else:
-        widths = [terminal_width * minimum / total_minimum for minimum in minimums]
-
-    rounded = [max(8, int(width)) for width in widths]
-    rounded[-1] = max(8, rounded[-1] + (terminal_width - sum(rounded)))
-    return rounded
 
 
 def _network_value_width(network_info: NetworkInfo, order: tuple[str, ...]) -> int:
@@ -315,13 +215,6 @@ def _network_value_width(network_info: NetworkInfo, order: tuple[str, ...]) -> i
             _label, value, _style = _network_row(network_info, label)
             widths.append(len(value))
     return max(widths, default=0)
-
-
-def _gpu_bar_width_for(widths: list[int] | None) -> int | None:
-    """Bar width that still fits into the (possibly narrower) GPU panel."""
-    if widths is None:
-        return None
-    return max(8, widths[-1] - 34)
 
 
 def _compact_layout(width: int | None, height: int | None) -> bool:
@@ -359,7 +252,9 @@ def _format_time(now: datetime, clock: str, show_seconds: bool) -> str:
     return now.strftime("%I:%M:%S %p" if show_seconds else "%I:%M %p")
 
 
-def _cpu_panel(cpu: CpuInfo, compact: bool = False, width: int | None = None) -> Panel:
+def _cpu_panel(
+    cpu: CpuInfo, compact: bool = False, width: int | None = None, *, height: int | None = None
+) -> Panel:
     table = Table.grid(expand=True)
     table.add_column(width=7)
     table.add_column(ratio=2)
@@ -387,7 +282,7 @@ def _cpu_panel(cpu: CpuInfo, compact: bool = False, width: int | None = None) ->
         table.add_row(Text("Freq", style="bold dim"), Text(_frequency_text(cpu), style="white"))
         table.add_row(Text("Temp", style="bold dim"), Text(_temperature_text(cpu), style="yellow"))
     table.add_row(Text("Threads", style="bold dim"), _thread_grid(cpu.per_cpu_percent))
-    return Panel(table, title="CPU", box=box.SQUARE, height=_panel_height(compact))
+    return Panel(table, title="CPU", box=box.SQUARE, height=height or _panel_height(compact))
 
 
 def _cpu_bar_width(width: int | None) -> int:
@@ -404,53 +299,51 @@ def _cpu_bar_width(width: int | None) -> int:
     return max(4, min(18, width - 2 - 7 - 2 - 16))
 
 
-def _network_is_stacked(
-    compact: bool,
-    terminal_height: int | None,
-    terminal_width: int | None,
-    network_info: NetworkInfo,
-    has_cpu: bool,
-) -> bool:
-    """Whether the Network panel gets its own full width row.
-
-    The regular layout uses the three columns of the requirements as soon as
-    the terminal is wide enough. The decision only looks at the terminal size,
-    the length of the addresses must never move the panels (R3-5).
-    """
-    if terminal_width is not None and terminal_width < NETWORK_MIN_WIDTH:
-        # Too narrow for three columns, the panel gets its own row.
-        return True
-    if compact:
-        return terminal_height is None or terminal_height >= 24
-    return False
-
-
-def _stacked_network_height(terminal_height: int | None, compact: bool = False) -> int:
-    """Height of the stacked Network panel, it must fit below the CPU/GPU row."""
-    if terminal_height is None:
-        return COMPACT_PANEL_HEIGHT if compact else PANEL_HEIGHT
-    used = COMPACT_STACKED_ROW_HEIGHT if compact else COMPACT_STACKED_ROW_HEIGHT + 6
-    minimum = 6 if compact else 4
-    return max(minimum, min(_panel_height(compact), terminal_height - used))
-
-
 def _network_panel(
     network_info: NetworkInfo,
-    compact: bool = False,
-    height: int | None = None,
-    width: int | None = None,
+    compact: bool,
+    height: int,
+    width: int | None,
+    chart: NetworkChart | None,
 ) -> Panel:
-    """The Network panel with the addresses, the rates and the counters.
-
-    Nothing disappears silently (R4-4): a row that does not fit is left out
-    as a whole and leaves a "..." marker behind, a secondary interface that
-    does not fit is folded into the "+N more" row.
-    """
-    panel_height = height if height is not None else _panel_height(compact)
-    budget = max(1, panel_height - 2)
-    content_width = (width - 4) if width else 0
-
+    """Fit network details and the chart into the space left by the upper rows."""
+    budget = height - 2
+    content_width = max(1, (width or 120) - 4)
     order = COMPACT_ROW_ORDER if compact else NETWORK_ROWS
+    chart_render = None
+    details = 4 if content_width < 84 or network_info.public_ipv6 else 3
+    if chart is not None and content_width >= 48 and budget >= details + 5:
+        chart_render = render_chart(network_info, chart, content_width, budget - details - 2)
+        budget = details
+    elif chart is not None and content_width >= 32 and budget >= 4:
+        chart_render = render_trends(network_info, chart, content_width)
+        budget -= 2
+
+    if chart_render is not None:
+        order = tuple(label for label in order if label not in ("Up", "Down"))
+    if budget < 4 and chart_render is None:
+        # Preserve both current rates in a very short window.
+        rates = [
+            Text(f"{label} {value}", style=style, no_wrap=True)
+            for label, value, style in (
+                _network_row(network_info, "Up"), _network_row(network_info, "Down")
+            )
+        ]
+        if budget == 1:
+            rates = [Text("  ").join(rates)]
+        body = Group(*rates)
+    else:
+        table = _network_details(network_info, order, content_width, budget)
+        body = Group(table, chart_render) if chart_render is not None else table
+    return Panel(body, title="Network", box=box.SQUARE, height=height, width=width)
+
+
+def _network_details(
+    network_info: NetworkInfo,
+    order: tuple[str, ...],
+    content_width: int,
+    budget: int,
+) -> Table:
     rows = _network_rows(network_info, order)
     extras = _network_extra_rows(network_info)
     label_width = max((len(label) for label, _value, _style in rows + extras), default=0)
@@ -464,13 +357,17 @@ def _network_panel(
     )
 
     pairs = 1
-    if not compact and not folded:
-        # Every value is short, the rows may share a line.
+    if not folded and (order != COMPACT_ROW_ORDER or budget >= len(NETWORK_MANDATORY_ROWS) + 2):
+        # Keep the core rows readable in a short static snapshot.
         pairs = _network_pair_count(
             content_width, label_width + value_width, len(rows) + len(extras), budget
         )
-        if -(-(len(rows) + len(extras)) // pairs) > budget:
-            pairs = 1
+        # Pairs also help when some optional details still need to be folded.
+        while pairs > 1:
+            value_column = _value_column_width(content_width, label_width, pairs)
+            if all(_value_height(value, value_column) == 1 for _, value, _ in rows + extras):
+                break
+            pairs -= 1
 
     if pairs > 1:
         items = _network_items(rows, extras, order, budget * pairs)
@@ -499,7 +396,7 @@ def _network_panel(
             cells.append(Text(value, style=style))
         cells.extend(Text("") for _ in range(pairs * 2 - len(cells)))
         table.add_row(*cells)
-    return Panel(table, title="Network", box=box.SQUARE, height=panel_height)
+    return table
 
 
 def _value_column_width(content_width: int, label_width: int, pairs: int) -> int:
@@ -588,7 +485,7 @@ def _network_items(
     limit: int,
 ) -> list[tuple[str, str, str]]:
     """The rows that fit into the item limit, the short values of a wide panel."""
-    by_label = dict(zip(order, rows))
+    by_label = {item[0]: item for item in rows}
     keep, used = [], 0
     for label in NETWORK_ROW_PRIORITY:
         if label not in by_label:
@@ -600,15 +497,15 @@ def _network_items(
         used += len(group)
     items = [by_label[label] for label in order if label in keep]
     free = limit - used
-    shown = []
-    for extra in extras:
-        if free <= 0:
-            break
-        shown.append(extra)
+    missing = len(keep) < len(rows)
+    if missing and free:
+        items.append((NETWORK_MISSING_MARKER, "", "dim"))
         free -= 1
-    hidden = len(extras) - len(shown)
-    if hidden:
-        items.append((f"+{hidden} more", "", "dim"))
+    if len(extras) <= free:
+        return items + extras
+    if free:
+        shown = free - 1
+        return items + extras[:shown] + [(f"+{len(extras) - shown} more", "", "dim")]
     return items
 
 
@@ -627,7 +524,7 @@ def _fit_network_rows(
     is left out as a whole and leaves a "..." marker behind, a secondary
     interface that does not fit is folded into the "+N more" row.
     """
-    by_label = dict(zip(order, rows))
+    by_label = {item[0]: item for item in rows}
 
     def select(limit: int) -> tuple[list[str], list[str], int]:
         chosen: list[str] = []
@@ -775,7 +672,7 @@ def _disk_log_row(
 ) -> Table | None:
     """The row with the Disk and the Log panel (Q-13).
 
-    The row sits below the CPU/Network/GPU row, the panels share the width
+    The row sits below the CPU/GPU row. The panels share the width
     one to two. A terminal that is too short leaves the row out instead of
     cutting a panel (section 3.3).
     """
@@ -1047,13 +944,16 @@ def _gpu_panel(
     terminal_width: int | None = None,
     bar_width: int | None = None,
     width: int | None = None,
+    *,
+    height: int | None = None,
 ) -> Panel:
+    height = height or _panel_height(compact)
     if not gpu_info.available:
         return Panel(
             gpu_info.error or "NVIDIA GPU not detected.",
             title="GPU",
             box=box.SQUARE,
-            height=_panel_height(compact),
+            height=height,
         )
 
     # A narrow panel gives the device name its own row, the name is then never
@@ -1142,9 +1042,9 @@ def _gpu_panel(
             Group(device, summary),
             title="GPU",
             box=box.SQUARE,
-            height=_panel_height(compact),
+            height=height,
         )
-    return Panel(summary, title="GPU", box=box.SQUARE, height=_panel_height(compact))
+    return Panel(summary, title="GPU", box=box.SQUARE, height=height)
 
 
 def _gpu_title(index: int, name: str, squeeze: bool = False) -> Text:
