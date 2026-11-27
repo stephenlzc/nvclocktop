@@ -18,6 +18,8 @@
 
 `nvclocktop` combines a large readable clock, CPU activity, memory usage, GPU metrics, network traffic, disk usage, and recent system logs in one colorful terminal dashboard.
 
+The screenshots use sample metrics, network addresses, and log entries.
+
 ## Preset Gallery
 
 <table>
