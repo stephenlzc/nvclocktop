@@ -23,7 +23,11 @@ class CpuInfo:
 
 def collect_cpu_info() -> CpuInfo:
     memory = psutil.virtual_memory()
-    frequency = psutil.cpu_freq()
+    try:
+        frequency = psutil.cpu_freq()
+    except (RuntimeError, SystemError, OSError, psutil.Error):
+        # Some macOS builds raise instead of reporting the frequency.
+        frequency = None
     return CpuInfo(
         model=_cpu_model(),
         usage_percent=psutil.cpu_percent(interval=None),
