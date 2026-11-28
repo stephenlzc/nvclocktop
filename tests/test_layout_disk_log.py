@@ -205,7 +205,7 @@ def test_live_layout_includes_three_rows_and_the_chart(fixed_clock, width, heigh
     assert "CPU" in upper and "GPU" in upper
     assert "Disk" in middle and "Log" in middle
     assert "Network" in bottom and len(bottom) == width
-    assert "−10 min" in rendered and "Now" in rendered
+    assert rendered.index("Now") < rendered.index("−5 min") < rendered.index("−10 min")
     assert "Up 1.2 MB/s" in rendered and "Down 5.6 MB/s" in rendered
     assert len(rendered.splitlines()) <= height
 

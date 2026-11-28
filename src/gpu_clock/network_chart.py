@@ -79,12 +79,12 @@ def render_chart(info: NetworkInfo, chart: NetworkChart, width: int, rows: int) 
         rows - 1: "0 B/s",
     }
     legend = Text(no_wrap=True)
-    up_marker, down_marker = ("↑", "↓") if braille else ("+", "*")
+    up_marker, down_marker = ("↑", "↓") if braille else ("+", "-")
     legend.append(f"{up_marker} Up {format_rate(info.upload_bps)}", UP_STYLE)
     legend.append("    ")
     legend.append(f"{down_marker} Down {format_rate(info.download_bps)}", DOWN_STYLE)
     lines = [legend]
-    corner, tick, vertical, horizontal = ("└", "┤", "│", "─") if braille else ("+", "+", "|", "-")
+    corner, tick, vertical, horizontal = ("└", "┤", "│", "─") if braille else ("+", "+", "|", "_")
     for row in range(rows):
         axis = corner if row == rows - 1 else (tick if row in labels else vertical)
         line = Text(f"{labels.get(row, ''):>{label_width}} {axis}", style="dim", no_wrap=True)
@@ -100,7 +100,7 @@ def render_chart(info: NetworkInfo, chart: NetworkChart, width: int, rows: int) 
                 line.append(horizontal if row == rows - 1 else " ")
         lines.append(line)
     minus = "−" if braille else "-"
-    left, middle, right = f"{minus}10 min", f"{minus}5 min", "Now"
+    left, middle, right = "Now", f"{minus}5 min", f"{minus}10 min"
     before_middle = (columns - len(middle)) // 2
     ticks = f"{left:<{before_middle}}{middle}"
     lines.append(Text(" " * (label_width + 2) + f"{ticks:<{columns - len(right)}}{right}", "dim"))
@@ -110,11 +110,11 @@ def render_chart(info: NetworkInfo, chart: NetworkChart, width: int, rows: int) 
 def _ascii_point(up: int, down: int) -> str:
     if up and down:
         return "#"
-    return "+" if up else "*"
+    return "+" if up else "-"
 
 
 def render_trends(info: NetworkInfo, chart: NetworkChart, width: int) -> Group:
-    blocks = "._-:=+*#" if getenv("TERM") == "linux" else _TREND_BLOCKS
+    blocks = "._-:=+o#" if getenv("TERM") == "linux" else _TREND_BLOCKS
     lines = []
     for upload, label, rate, style in (
         (True, "Up", info.upload_bps, UP_STYLE),
@@ -148,7 +148,7 @@ def _series_columns(
                 segments.append(segment)
                 segment = {}
         if rate is not None:
-            col = round((1 - age / HISTORY_SECONDS) * (columns - 1))
+            col = round(age / HISTORY_SECONDS * (columns - 1))
             segment[col] = max(segment.get(col, 0.0), rate)
         last_at = sample.at
     if segment:
@@ -165,7 +165,7 @@ def _draw_series(
         for x, value in segment.items():
             y = round((1 - min(1, value / chart.ceiling)) * (height - 1))
             x0, y0 = (x, y) if previous is None else previous
-            steps = max(1, abs(y - y0), x - x0)
+            steps = max(1, abs(y - y0), abs(x - x0))
             for step in range(steps + 1):
                 dot_x = round(x0 + (x - x0) * step / steps)
                 dot_y = round(y0 + (y - y0) * step / steps)

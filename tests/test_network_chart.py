@@ -41,8 +41,8 @@ def test_plot_keeps_the_peak_when_several_samples_share_one_column():
     chart = NetworkChart(
         600, (RateSample(599, 10, 0), RateSample(600, 1, 0)), 16
     )
-    assert _series_columns(chart, 60, upload=True) == [{59: 10}]
-    assert _series_columns(chart, 60, upload=False) == [{59: 0}]
+    assert _series_columns(chart, 60, upload=True) == [{0: 10}]
+    assert _series_columns(chart, 60, upload=False) == [{0: 0}]
 
 
 def test_plot_does_not_interpolate_across_missing_samples_or_elapsed_gaps():
@@ -56,14 +56,21 @@ def test_plot_does_not_interpolate_across_missing_samples_or_elapsed_gaps():
         ),
         4,
     )
-    assert _series_columns(chart, 601, upload=True) == [{595: 4}, {597: 0}, {600: 0}]
-    assert set(_draw_series(chart, 601, 8, upload=True)) == {(0, 297), (1, 298), (1, 300)}
+    assert _series_columns(chart, 601, upload=True) == [{5: 4}, {3: 0}, {0: 0}]
+    assert set(_draw_series(chart, 601, 8, upload=True)) == {(0, 2), (1, 1), (1, 0)}
 
 
-def test_plot_leaves_empty_history_to_the_left_and_puts_zero_at_the_baseline():
+def test_plot_leaves_empty_history_to_the_right_and_puts_zero_at_the_baseline():
     chart = NetworkChart(100, (RateSample(100, 0, None),), 4)
-    assert set(_draw_series(chart, 80, 16, upload=True)) == {(3, 39)}
+    assert set(_draw_series(chart, 80, 16, upload=True)) == {(3, 0)}
     assert _draw_series(chart, 80, 16, upload=False) == {}
+
+
+def test_plot_connects_adjacent_samples_from_right_to_left():
+    chart = NetworkChart(600, (RateSample(599, 4, None), RateSample(600, 4, None)), 4)
+    assert set(_draw_series(chart, 1801, 4, upload=True, braille=False)) == {
+        (0, 0), (0, 1), (0, 2), (0, 3)
+    }
 
 
 def test_linux_virtual_console_has_ascii_chart_and_trends(monkeypatch):
@@ -76,5 +83,7 @@ def test_linux_virtual_console_has_ascii_chart_and_trends(monkeypatch):
 
     rendered = output.getvalue()
     assert rendered.isascii()
-    assert "+ Up 0 B/s" in rendered and "* Down 4 B/s" in rendered
-    assert "-10 min" in rendered and "Now" in rendered
+    assert "+ Up 0 B/s" in rendered and "- Down 4 B/s" in rendered
+    assert "*" not in rendered
+    assert rendered.index("Now") < rendered.index("-5 min") < rendered.index("-10 min")
+    assert rendered.splitlines()[1].startswith("4 B/s +-")

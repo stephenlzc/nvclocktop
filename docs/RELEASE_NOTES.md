@@ -1,5 +1,11 @@
 # Release Notes
 
+## v1.2.1
+
+- Put `Now` on the left of the Network chart so older samples move right.
+- Use `-` to plot download samples in the Linux virtual console.
+- Refresh the six README screenshots with the corrected time axis.
+
 ## v1.2.0
 
 - Arranged the dashboard in three rows with CPU / GPU, Disk / Log, and a full-width Network panel.
