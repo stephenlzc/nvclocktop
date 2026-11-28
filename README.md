@@ -3,6 +3,10 @@
 <h1>nvclocktop</h1>
 
 <p>
+  <a href="https://pepy.tech/projects/nvclocktop"><img src="https://static.pepy.tech/badge/nvclocktop" alt="Total PyPI downloads"></a>
+</p>
+
+<p>
   <strong>A fullscreen terminal clock and GPU dashboard for NVIDIA Linux workstations and Apple Silicon Macs.</strong>
 </p>
 
