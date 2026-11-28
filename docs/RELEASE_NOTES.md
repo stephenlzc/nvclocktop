@@ -1,5 +1,9 @@
 # Release Notes
 
+## v1.2.2
+
+- Draw connected upload and download lines on Linux virtual consoles. Upload is pink, download is green, and cells shared by both traces are light gray.
+
 ## v1.2.1
 
 - Put `Now` on the left of the Network chart so older samples move right.

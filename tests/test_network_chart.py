@@ -8,6 +8,8 @@ from gpu_clock.network_chart import (
     NetworkChart,
     NetworkHistory,
     RateSample,
+    _LINE_GLYPHS,
+    _draw_connected_series,
     _draw_series,
     _series_columns,
     render_chart,
@@ -68,22 +70,50 @@ def test_plot_leaves_empty_history_to_the_right_and_puts_zero_at_the_baseline():
 
 def test_plot_connects_adjacent_samples_from_right_to_left():
     chart = NetworkChart(600, (RateSample(599, 4, None), RateSample(600, 4, None)), 4)
-    assert set(_draw_series(chart, 1801, 4, upload=True, braille=False)) == {
+    assert set(_draw_connected_series(chart, 1801, 4, upload=True)) == {
         (0, 0), (0, 1), (0, 2), (0, 3)
     }
 
 
-def test_linux_virtual_console_has_ascii_chart_and_trends(monkeypatch):
+def test_connected_plot_uses_corners_and_keeps_missing_samples_open():
+    chart = NetworkChart(
+        600, tuple(
+            RateSample(595 + index, rate, None)
+            for index, rate in enumerate((0, None, 0, 4, 4, 0))
+        ), 4,
+    )
+    cells = _draw_connected_series(chart, 601, 4, upload=True)
+    glyphs = {(y, x): _LINE_GLYPHS[mask] for (y, x), mask in cells.items()}
+
+    assert [glyphs[(0, x)] for x in (1, 2, 3)] == ["┌", "─", "┐"]
+    assert [glyphs[(y, 1)] for y in (1, 2, 3)] == ["│", "│", "┘"]
+    assert all(x != 4 for _, x in glyphs)
+    assert glyphs[(3, 5)] == "─"
+
+
+def test_linux_virtual_console_draws_lines_and_uses_gray_for_overlap(monkeypatch):
     monkeypatch.setenv("TERM", "linux")
-    fixture = NetworkChart(100, (RateSample(100, 0, 4),), 4)
+    fixture = NetworkChart(100, (RateSample(88, 0, 4), RateSample(100, 0, 0)), 4)
     output = StringIO()
     console = Console(file=output, width=80)
     info = NetworkInfo(upload_bps=0, download_bps=4)
-    console.print(render_chart(info, fixture, 60, 4), render_trends(info, fixture, 60))
+    chart = render_chart(info, fixture, 60, 4)
+    console.print(chart)
 
     rendered = output.getvalue()
-    assert rendered.isascii()
-    assert "+ Up 0 B/s" in rendered and "- Down 4 B/s" in rendered
-    assert "*" not in rendered
+    assert "─ Up 0 B/s" in rendered and "─ Down 4 B/s" in rendered
+    assert not (set(rendered) & {"+", "*", "#"})
     assert rendered.index("Now") < rendered.index("-5 min") < rendered.index("-10 min")
-    assert rendered.splitlines()[1].startswith("4 B/s +-")
+    assert rendered.splitlines()[1].startswith("4 B/s ┤ ─")
+    assert chart.renderables[4].spans[0].style == "not dim white"
+
+
+def test_linux_compact_trends_still_fit_their_two_rows(monkeypatch):
+    monkeypatch.setenv("TERM", "linux")
+    info = NetworkInfo(upload_bps=0, download_bps=4)
+    fixture = NetworkChart(100, (RateSample(100, 0, 4),), 4)
+    output = StringIO()
+    Console(file=output, width=60).print(render_trends(info, fixture, 60))
+    lines = output.getvalue().splitlines()
+    assert len(lines) == 2 and all(len(line) <= 60 for line in lines)
+    assert lines[0].startswith("Up") and lines[1].startswith("Down")

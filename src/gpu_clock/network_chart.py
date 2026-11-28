@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from os import getenv
 
@@ -16,6 +16,9 @@ UP_STYLE = "#f19aed"
 DOWN_STYLE = "#65dfaa"
 _BRAILLE_BITS = ((1, 2, 4, 64), (8, 16, 32, 128))
 _TREND_BLOCKS = "▁▂▃▄▅▆▇█"
+_LEFT, _RIGHT, _UP, _DOWN = 1, 2, 4, 8
+# Indexed by the directions in which a stroke leaves the cell.
+_LINE_GLYPHS = " ───│┘└┴│┐┌┬│┤├┼"
 
 
 @dataclass(frozen=True)
@@ -69,31 +72,37 @@ def render_chart(info: NetworkInfo, chart: NetworkChart, width: int, rows: int) 
     label_width = max(len(format_rate(chart.ceiling)), len("0 B/s"))
     columns = width - label_width - 2
     braille = getenv("TERM") != "linux"
-    dot_width = columns * (2 if braille else 1)
-    dot_height = rows * (4 if braille else 1)
-    upload = _draw_series(chart, dot_width, dot_height, upload=True, braille=braille)
-    download = _draw_series(chart, dot_width, dot_height, upload=False, braille=braille)
+    if braille:
+        upload = _draw_series(chart, columns * 2, rows * 4, upload=True)
+        download = _draw_series(chart, columns * 2, rows * 4, upload=False)
+        up_style, down_style, shared_style = UP_STYLE, DOWN_STYLE, "bold white"
+        up_marker, down_marker = "↑", "↓"
+    else:
+        upload = _draw_connected_series(chart, columns, rows, upload=True)
+        download = _draw_connected_series(chart, columns, rows, upload=False)
+        up_style, down_style, shared_style = "bright_magenta", "bright_green", "white"
+        up_marker = down_marker = "─"
     labels = {
         0: format_rate(chart.ceiling),
         rows // 2: format_rate(chart.ceiling * (rows - 1 - rows // 2) / (rows - 1)),
         rows - 1: "0 B/s",
     }
     legend = Text(no_wrap=True)
-    up_marker, down_marker = ("↑", "↓") if braille else ("+", "-")
-    legend.append(f"{up_marker} Up {format_rate(info.upload_bps)}", UP_STYLE)
+    legend.append(f"{up_marker} Up {format_rate(info.upload_bps)}", up_style)
     legend.append("    ")
-    legend.append(f"{down_marker} Down {format_rate(info.download_bps)}", DOWN_STYLE)
+    legend.append(f"{down_marker} Down {format_rate(info.download_bps)}", down_style)
     lines = [legend]
-    corner, tick, vertical, horizontal = ("└", "┤", "│", "─") if braille else ("+", "+", "|", "_")
+    horizontal = "─" if braille else "_"
     for row in range(rows):
-        axis = corner if row == rows - 1 else (tick if row in labels else vertical)
+        axis = "└" if row == rows - 1 else ("┤" if row in labels else "│")
         line = Text(f"{labels.get(row, ''):>{label_width}} {axis}", style="dim", no_wrap=True)
         for col in range(columns):
             up = upload.get((row, col), 0)
             down = download.get((row, col), 0)
             if up or down:
-                style = "bold white" if up and down else (UP_STYLE if up else DOWN_STYLE)
-                glyph = chr(0x2800 + (up | down)) if braille else _ascii_point(up, down)
+                style = shared_style if up and down else (up_style if up else down_style)
+                mask = up | down
+                glyph = chr(0x2800 + mask) if braille else _LINE_GLYPHS[mask]
                 # Override the axis dimming while drawing the series.
                 line.append(glyph, f"not dim {style}")
             else:
@@ -105,12 +114,6 @@ def render_chart(info: NetworkInfo, chart: NetworkChart, width: int, rows: int) 
     ticks = f"{left:<{before_middle}}{middle}"
     lines.append(Text(" " * (label_width + 2) + f"{ticks:<{columns - len(right)}}{right}", "dim"))
     return Group(*lines)
-
-
-def _ascii_point(up: int, down: int) -> str:
-    if up and down:
-        return "#"
-    return "+" if up else "-"
 
 
 def render_trends(info: NetworkInfo, chart: NetworkChart, width: int) -> Group:
@@ -156,21 +159,50 @@ def _series_columns(
     return segments
 
 
+def _plot_row(value: float, ceiling: float, height: int) -> int:
+    return round((1 - min(1, value / ceiling)) * (height - 1))
+
+
+def _draw_connected_series(
+    chart: NetworkChart, width: int, height: int, *, upload: bool
+) -> dict[tuple[int, int], int]:
+    cells: dict[tuple[int, int], int] = defaultdict(int)
+    for segment in _series_columns(chart, width, upload=upload):
+        points = [
+            (x, _plot_row(value, chart.ceiling, height))
+            for x, value in reversed(segment.items())
+        ]
+        if len(points) == 1:
+            x, y = points[0]
+            cells[y, x] |= _LEFT | _RIGHT
+        for (start, start_row), (end, end_row) in zip(points, points[1:]):
+            row = start_row
+            for x in range(start + 1, end + 1):
+                target_row = round(start_row + (end_row - start_row) * (x - start) / (end - start))
+                cells[row, x - 1] |= _RIGHT
+                cells[row, x] |= _LEFT
+                for y in range(min(row, target_row), max(row, target_row)):
+                    cells[y, x] |= _DOWN
+                    cells[y + 1, x] |= _UP
+                row = target_row
+    return cells
+
+
 def _draw_series(
-    chart: NetworkChart, width: int, height: int, *, upload: bool, braille: bool = True
+    chart: NetworkChart, width: int, height: int, *, upload: bool
 ) -> dict[tuple[int, int], int]:
     cells: dict[tuple[int, int], int] = {}
     for segment in _series_columns(chart, width, upload=upload):
         previous = None
         for x, value in segment.items():
-            y = round((1 - min(1, value / chart.ceiling)) * (height - 1))
+            y = _plot_row(value, chart.ceiling, height)
             x0, y0 = (x, y) if previous is None else previous
             steps = max(1, abs(y - y0), abs(x - x0))
             for step in range(steps + 1):
                 dot_x = round(x0 + (x - x0) * step / steps)
                 dot_y = round(y0 + (y - y0) * step / steps)
-                row, col = (dot_y // 4, dot_x // 2) if braille else (dot_y, dot_x)
-                bit = _BRAILLE_BITS[dot_x % 2][dot_y % 4] if braille else 1
+                row, col = dot_y // 4, dot_x // 2
+                bit = _BRAILLE_BITS[dot_x % 2][dot_y % 4]
                 cells[row, col] = cells.get((row, col), 0) | bit
             previous = (x, y)
     return cells

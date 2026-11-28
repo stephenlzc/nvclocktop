@@ -80,7 +80,7 @@ In a short terminal, the Network chart can shrink to two compact trends or just 
 
 ## Network and privacy
 
-Live mode samples the machine's upload and download rates once per second and keeps the last 10 minutes in memory. `--refresh` controls screen updates. The newest samples appear on the left at `Now` and move right toward `−10 min` as they age. On the Linux virtual console, `+` marks upload and `-` marks download. The legend shows the latest rates. `--once` prints a static snapshot with the Up and Down fields.
+Live mode samples the machine's upload and download rates once per second and keeps the last 10 minutes in memory. `--refresh` controls screen updates. The newest samples appear on the left at `Now` and move right toward `−10 min` as they age. The Linux virtual console draws connected pink and green lines and uses light gray where they share a cell. The legend shows the latest rates. `--once` prints a static snapshot with the Up and Down fields.
 
 ```text
 If     en0
